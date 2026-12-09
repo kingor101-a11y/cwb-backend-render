@@ -26,7 +26,7 @@ def _mock_result():
     return {"receipt_info": {"store_name": "로컬 개발 테스트 매장", "biz_number": "",
             "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "total_amount": 12000,
             "supply_value": 10909, "vat": 1091, "tax_exempt_amount": 0, "payment_method": "카드"},
-            "classification": {"account_code": "복리후생비", "is_tax_free": False,
+            "classification": {"account_code": "식비", "is_tax_free": False,
                                "reason": "로컬 디버그 모드의 기본 응답입니다."}, "items": []}
 
 
