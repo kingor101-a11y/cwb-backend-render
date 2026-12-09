@@ -1,0 +1,13 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.3
+python-multipart==0.0.20
+google-genai==1.70.0
+firebase-admin==7.5.0
+python-dotenv==1.1.1
+pydantic==2.11.7
+pydantic-settings==2.10.1
+Pillow==10.1.0
+pandas==3.0.2
+openpyxl==3.1.5
+# Cloud PostgreSQL driver; only imported when DATABASE_URL is set.
+psycopg[binary]==3.2.9

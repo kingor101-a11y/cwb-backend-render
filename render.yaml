@@ -1,0 +1,40 @@
+# Render Blueprint for the CWB receipt API (free plan, no card required).
+# Copied to the root of the deploy repo by tools/export_render_repo.py.
+# Values marked "sync: false" are entered once in the Render dashboard.
+services:
+  - type: web
+    name: cwb-backend
+    runtime: python
+    plan: free
+    # Closest Render region to the Supabase database (ap-south-1) and to Korea.
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips=*
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      - key: AUTH_MODE
+        value: firebase
+      - key: ALLOW_LOCAL_AUTH
+        value: "false"
+      - key: REQUIRE_FIREBASE_AUTH
+        value: "true"
+      - key: FIREBASE_PROJECT_ID
+        value: cwb-receipt
+      - key: DEBUG
+        value: "false"
+      - key: CORS_ORIGINS
+        value: https://cwb-receipt.web.app,https://cwb-receipt.firebaseapp.com
+      # Upload the service-account key as a Render Secret File with this name.
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        value: /etc/secrets/cwb-firebase-key.json
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_FIREBASE_UIDS
+        sync: false

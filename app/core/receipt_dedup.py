@@ -1,0 +1,256 @@
+"""Owner-scoped upload idempotency. Additive metadata; original receipts stay intact."""
+from contextlib import closing
+from datetime import date, time as clock_time
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import re
+import time
+from uuid import uuid4
+
+LEASE_SECONDS = 30 * 60
+
+
+class UploadInProgress(Exception):
+    pass
+
+
+def _uid(value):
+    if not isinstance(value, str) or not value or value != value.strip() or len(value) > 128:
+        raise ValueError("Invalid owner")
+    return value
+
+
+def _connect(path=None):
+    # Same database as the receipts: cloud PostgreSQL or local receipts.db.
+    from app.core.receipt_database import connect
+    return connect(path)
+
+
+TABLES = {
+    "cwb_dedup_uploads": """CREATE TABLE cwb_dedup_uploads (
+        owner_uid TEXT NOT NULL, source_hash TEXT NOT NULL,
+        receipt_id INTEGER, claim_token TEXT, started_at REAL,
+        PRIMARY KEY(owner_uid, source_hash),
+        CHECK ((receipt_id IS NULL AND claim_token IS NOT NULL AND started_at IS NOT NULL)
+            OR (receipt_id IS NOT NULL AND claim_token IS NULL AND started_at IS NULL)))""",
+    "cwb_dedup_records": """CREATE TABLE cwb_dedup_records (
+        receipt_id INTEGER PRIMARY KEY, owner_uid TEXT NOT NULL,
+        transaction_key TEXT, analysis_json TEXT NOT NULL,
+        UNIQUE(owner_uid, transaction_key))""",
+}
+TRIGGER = """CREATE TRIGGER cwb_dedup_delete AFTER DELETE ON receipts BEGIN
+    DELETE FROM cwb_dedup_uploads WHERE receipt_id=OLD.id AND owner_uid=OLD.owner_uid;
+    DELETE FROM cwb_dedup_records WHERE receipt_id=OLD.id AND owner_uid=OLD.owner_uid;
+END"""
+
+
+def migrate(path):
+    """Run offline by installer, inside one transaction. No receipt backfill/deletion."""
+    with closing(_connect(path)) as con, con:
+        if getattr(con, "dialect", "sqlite") == "postgresql":
+            # PostgreSQL gets the full schema, trigger included, from one place.
+            from app.core.database_backend import ensure_postgres_schema
+            ensure_postgres_schema(con)
+            return
+        con.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in con.execute("PRAGMA table_info(receipts)")}
+        if not {"id", "owner_uid", "date", "biz_number", "total_amount", "item_summary"} <= columns:
+            raise ValueError("Install the Firebase owner update first")
+        for name, ddl in {**TABLES, "cwb_dedup_delete": TRIGGER}.items():
+            existing = con.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
+            if existing:
+                if re.sub(r"\s+", " ", existing[0]).strip() != re.sub(r"\s+", " ", ddl).strip():
+                    raise ValueError("Unrecognized dedup schema: " + name)
+            else:
+                con.execute(ddl)
+
+
+def file_fingerprint(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(128 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def transaction_key(analysis):
+    """Conservative exact comparison of visible identifiers, never fuzzy totals."""
+    info = analysis.get("receipt_info", {})
+    business = re.sub(r"[\s-]", "", str(info.get("biz_number", "")))
+    approval = str(info.get("approval_number", "")).strip().upper()
+    day = str(info.get("date", "")).strip()
+    paid_at = str(info.get("payment_time", "")).strip()
+    kind = info.get("transaction_type", "unknown")
+    if not re.fullmatch(r"[0-9]{10}", business) or len(set(business)) == 1:
+        return None
+    if not re.fullmatch(r"[A-Z0-9]{6,32}", approval) or not any(c.isdigit() for c in approval):
+        return None
+    if len(set(approval)) == 1 or kind not in {"purchase", "cancel", "refund"}:
+        return None
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        return None
+    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?", paid_at):
+        return None
+    try:
+        date.fromisoformat(day)
+        clock_time.fromisoformat(paid_at)
+        raw_amount = info.get("total_amount")
+        if isinstance(raw_amount, bool):
+            return None
+        amount = Decimal(str(raw_amount))
+        if not amount.is_finite() or amount <= 0:
+            return None
+    except (ValueError, InvalidOperation):
+        return None
+    # Preserve time precision: 12:30 is not equated to a guessed 12:30:00.
+    parts = ["cwb-transaction-v1", business, day, paid_at, approval, kind, str(amount.normalize())]
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _duplicate_receipt(row):
+    return {
+        "id": int(row["id"]),
+        "date": row["date"],
+        "store_name": row["store_name"],
+        "biz_number": row["biz_number"],
+        "total_amount": row["total_amount"],
+        "item_summary": row["item_summary"],
+    }
+
+
+def _duplicate_warning(duplicate_receipt, parsed_data):
+    return {
+        "success": True,
+        "message": "이미 저장된 것으로 보이는 영수증입니다. 확인 후 강제 저장해 주세요.",
+        "receipt_id": None,
+        "analysis_result": parsed_data,
+        "parsed_data": parsed_data,
+        "is_duplicate": True,
+        "duplicate_receipt": duplicate_receipt,
+    }
+
+
+def _existing(con, owner, receipt_id):
+    row = con.execute("SELECT r.*, d.analysis_json FROM receipts r JOIN cwb_dedup_records d "
+                      "ON d.receipt_id=r.id AND d.owner_uid=r.owner_uid "
+                      "WHERE r.id=? AND r.owner_uid=?", (receipt_id, owner)).fetchone()
+    if row is None:
+        return None
+    result = json.loads(row["analysis_json"])
+    info = result["receipt_info"]
+    for key in ("date", "store_name", "biz_number", "total_amount", "supply_value", "vat",
+                "tax_exempt_amount", "payment_method", "card_company", "card_number"):
+        if row[key] is not None:
+            info[key] = row[key]
+    result["classification"]["account_code"] = row["account_code"] or ""
+    old_summary = ", ".join(str(item["name"]) for item in result.get("items", [])[:5] if item.get("name"))
+    if row["item_summary"] is not None and row["item_summary"] != old_summary:
+        result["items"] = [{"name": row["item_summary"], "price": 0, "is_tax_free": False}]
+    return _duplicate_warning(_duplicate_receipt(row), result)
+
+
+def claim(owner, source_hash, path=None, *, force_save=False):
+    """Return (token, None) or (None, existing response); a pending retry costs no AI."""
+    _uid(owner)
+    if not re.fullmatch(r"[a-f0-9]{64}", source_hash):
+        raise ValueError("Invalid upload hash")
+    now = time.time()
+    with closing(_connect(path)) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT * FROM cwb_dedup_uploads WHERE owner_uid=? AND source_hash=?",
+                          (owner, source_hash)).fetchone()
+        if row:
+            if row["receipt_id"] is not None:
+                if not force_save:
+                    response = _existing(con, owner, row["receipt_id"])
+                    if response:
+                        return None, response
+            elif now - row["started_at"] < LEASE_SECONDS:
+                raise UploadInProgress()
+            con.execute("DELETE FROM cwb_dedup_uploads WHERE owner_uid=? AND source_hash=?", (owner, source_hash))
+        token = uuid4().hex
+        con.execute("INSERT INTO cwb_dedup_uploads VALUES (?,?,NULL,?,?)", (owner, source_hash, token, now))
+        return token, None
+
+
+def release(owner, source_hash, token, path=None):
+    _uid(owner)
+    with closing(_connect(path)) as con, con:
+        con.execute("DELETE FROM cwb_dedup_uploads WHERE owner_uid=? AND source_hash=? "
+                    "AND claim_token=? AND receipt_id IS NULL", (owner, source_hash, token))
+
+
+def finish(
+    owner,
+    source_hash,
+    token,
+    analysis,
+    insert_receipt,
+    path=None,
+    *,
+    force_save=False,
+    find_duplicate=None,
+):
+    """Serialize identity lookup + receipt + metadata insert in one SQLite transaction."""
+    _uid(owner)
+    key = transaction_key(analysis)
+    with closing(_connect(path)) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        valid = con.execute("SELECT 1 FROM cwb_dedup_uploads WHERE owner_uid=? AND source_hash=? "
+                            "AND claim_token=? AND receipt_id IS NULL", (owner, source_hash, token)).fetchone()
+        if not valid:
+            raise UploadInProgress()
+        duplicate = (
+            find_duplicate(con, analysis, user_id=owner)
+            if find_duplicate is not None and not force_save
+            else None
+        )
+        match = (
+            con.execute(
+                "SELECT receipt_id FROM cwb_dedup_records "
+                "WHERE owner_uid=? AND transaction_key=?",
+                (owner, key),
+            ).fetchone()
+            if key and not force_save and duplicate is None
+            else None
+        )
+        if duplicate is not None:
+            rid = duplicate["id"]
+            encoded = json.dumps(analysis, ensure_ascii=False, allow_nan=False)
+            metadata_exists = con.execute(
+                "SELECT 1 FROM cwb_dedup_records WHERE receipt_id=? AND owner_uid=?",
+                (rid, owner),
+            ).fetchone()
+            if metadata_exists is None:
+                # Legacy rows may predate upload idempotency. Attach only
+                # metadata so the same source can be warned without another
+                # AI call; no new receipt ledger row is created.
+                con.execute(
+                    "INSERT INTO cwb_dedup_records VALUES (?,?,NULL,?)",
+                    (rid, owner, encoded),
+                )
+            response = _duplicate_warning(duplicate, analysis)
+        elif match:
+            row = con.execute(
+                "SELECT * FROM receipts WHERE id=? AND owner_uid=?",
+                (match[0], owner),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Dedup record ownership mismatch")
+            rid = int(row["id"])
+            response = _duplicate_warning(_duplicate_receipt(row), analysis)
+        else:
+            # Serialization/validation must succeed before any new ledger row is committed.
+            encoded = json.dumps(analysis, ensure_ascii=False, allow_nan=False)
+            rid = insert_receipt(con, analysis, user_id=owner)
+            # A user-approved duplicate must not collide with the unique exact
+            # transaction key. It remains protected by its upload fingerprint.
+            stored_key = None if force_save else key
+            con.execute("INSERT INTO cwb_dedup_records VALUES (?,?,?,?)", (rid, owner, stored_key, encoded))
+            response = {"success": True, "message": "영수증 분석이 완료되었습니다.", "receipt_id": rid,
+                        "analysis_result": analysis, "parsed_data": analysis,
+                        "duplicate_receipt": None, "is_duplicate": False}
+        con.execute("UPDATE cwb_dedup_uploads SET receipt_id=?,claim_token=NULL,started_at=NULL "
+                    "WHERE owner_uid=? AND source_hash=? AND claim_token=?", (rid, owner, source_hash, token))
+        return response

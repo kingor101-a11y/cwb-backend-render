@@ -1,0 +1,12 @@
+# Never commit secrets or data; Render injects them at runtime.
+.env
+.env.*
+*.db
+*.sqlite*
+*.log
+*.json
+!app/**/*.json
+__pycache__/
+*.py[cod]
+temp/
+excel_results/
