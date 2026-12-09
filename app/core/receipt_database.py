@@ -95,8 +95,11 @@ def consume_attempt(owner_uid: str, limit, database_path=None, *, period=None) -
         used = int(row[0]) if row else 0
         if limit is not None and used >= limit:
             return False
+        # Qualify the column: PostgreSQL rejects a bare "attempts" here as ambiguous
+        # (existing row vs. EXCLUDED); SQLite accepts both forms.
         connection.execute(
             """INSERT INTO cwb_monthly_usage(owner_uid,period,attempts) VALUES(?,?,1)
-            ON CONFLICT(owner_uid,period) DO UPDATE SET attempts=attempts+1""", (owner_uid, period)
+            ON CONFLICT(owner_uid,period) DO UPDATE SET attempts=cwb_monthly_usage.attempts+1""",
+            (owner_uid, period),
         )
         return True
