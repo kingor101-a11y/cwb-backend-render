@@ -188,9 +188,15 @@ def find_duplicate_receipt(
     return None
 
 
-def insert_analysis_result(connection, analysis_result, *, user_id):
-    """Insert using the caller's transaction, including dedup metadata atomically."""
-    require_uid(user_id)
+RECEIPT_ANALYSIS_COLUMNS = (
+    "date", "store_name", "biz_number", "total_amount", "supply_value",
+    "vat", "tax_exempt_amount", "account_code", "item_summary",
+    "payment_method", "card_company", "card_number",
+)
+
+
+def receipt_values_from_analysis(analysis_result) -> tuple:
+    """Receipt column values (RECEIPT_ANALYSIS_COLUMNS order) from an AI analysis."""
     info = analysis_result.get("receipt_info", {})
     classification = analysis_result.get("classification", {})
     items = analysis_result.get("items", [])
@@ -214,33 +220,48 @@ def insert_analysis_result(connection, analysis_result, *, user_id):
         if info.get(field_name) and str(info.get(field_name)).strip()
     ), "")
 
+    return (
+        normalized_date,
+        info.get("store_name", ""),
+        info.get("biz_number", ""),
+        info.get("total_amount", 0) or 0,
+        info.get("supply_value", 0) or 0,
+        info.get("vat", 0) or 0,
+        info.get("tax_exempt_amount", 0) or 0,
+        classification.get("account_code", ""),
+        item_summary,
+        info.get("payment_method", ""),
+        card_company,
+        card_number,
+    )
+
+
+def insert_analysis_result(connection, analysis_result, *, user_id):
+    """Insert using the caller's transaction, including dedup metadata atomically."""
+    require_uid(user_id)
+    values = receipt_values_from_analysis(analysis_result)
     cursor = connection.execute(
-        """
-        INSERT INTO receipts (
-            date, store_name, biz_number, total_amount, supply_value,
-            vat, tax_exempt_amount, account_code, item_summary,
-            payment_method, card_company, card_number, owner_uid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        f"""
+        INSERT INTO receipts ({', '.join(RECEIPT_ANALYSIS_COLUMNS)}, owner_uid)
+        VALUES ({', '.join('?' for _ in RECEIPT_ANALYSIS_COLUMNS)}, ?)
         RETURNING id
         """,
-        (
-            normalized_date,
-            info.get("store_name", ""),
-            info.get("biz_number", ""),
-            info.get("total_amount", 0) or 0,
-            info.get("supply_value", 0) or 0,
-            info.get("vat", 0) or 0,
-            info.get("tax_exempt_amount", 0) or 0,
-            classification.get("account_code", ""),
-            item_summary,
-            info.get("payment_method", ""),
-            card_company,
-            card_number,
-            user_id,
-        ),
+        (*values, user_id),
     )
     # RETURNING works on SQLite 3.35+ and PostgreSQL (which has no lastrowid).
     return int(cursor.fetchone()[0])
+
+
+def update_analysis_result(connection, receipt_id, analysis_result, *, user_id) -> bool:
+    """Overwrite a saved receipt with a new analysis (caller's transaction)."""
+    require_uid(user_id)
+    values = receipt_values_from_analysis(analysis_result)
+    cursor = connection.execute(
+        f"UPDATE receipts SET {', '.join(f'{c} = ?' for c in RECEIPT_ANALYSIS_COLUMNS)} "
+        "WHERE id = ? AND owner_uid = ?",
+        (*values, receipt_id, user_id),
+    )
+    return cursor.rowcount == 1
 
 
 def save_analysis_result(analysis_result, database_path=None, *, user_id):

@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: Optional[str] = Field(default=None, repr=False)
     GOOGLE_API_KEY: Optional[str] = Field(default=None, repr=False)
     GEMINI_MODEL: str = "gemini-2.5-flash"
+    # "정밀 분석" button. Pro models need a paid Gemini API plan (the free tier has
+    # no Pro quota), so the default is the strongest model available for free.
+    # With billing enabled, set e.g. GEMINI_PRECISE_MODEL=gemini-3.1-pro-preview.
+    GEMINI_PRECISE_MODEL: str = "gemini-3.8-flash"
 
     # Retained only for inactive legacy modules; no longer used for auth.
     SUPABASE_URL: Optional[str] = Field(default=None, repr=False)

@@ -18,6 +18,10 @@ class UploadInProgress(Exception):
     pass
 
 
+class ReceiptNotFound(Exception):
+    pass
+
+
 def _uid(value):
     if not isinstance(value, str) or not value or value != value.strip() or len(value) > 128:
         raise ValueError("Invalid owner")
@@ -257,3 +261,42 @@ def finish(
         con.execute("UPDATE cwb_dedup_uploads SET receipt_id=?,claim_token=NULL,started_at=NULL "
                     "WHERE owner_uid=? AND source_hash=? AND claim_token=?", (rid, owner, source_hash, token))
         return response
+
+
+def replace_analysis(owner, receipt_id, source_hash, analysis, update_receipt, path=None):
+    """Re-analysis (e.g. "정밀 분석"): overwrite a saved receipt instead of adding one.
+
+    The receipt row, its stored analysis/transaction key and the photo's upload
+    fingerprint are updated in one transaction, so later uploads of the same
+    photo or transaction are recognized as this receipt.
+    """
+    _uid(owner)
+    key = transaction_key(analysis)
+    encoded = json.dumps(analysis, ensure_ascii=False, allow_nan=False)
+    with closing(_connect(path)) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if not update_receipt(con, receipt_id, analysis, user_id=owner):
+            raise ReceiptNotFound()
+        if key:
+            # Another saved receipt already owns this exact transaction: keep the
+            # unique key there and leave this one protected by its photo hash.
+            taken = con.execute(
+                "SELECT 1 FROM cwb_dedup_records WHERE owner_uid=? AND transaction_key=? AND receipt_id<>?",
+                (owner, key, receipt_id),
+            ).fetchone()
+            if taken:
+                key = None
+        con.execute(
+            "INSERT INTO cwb_dedup_records VALUES (?,?,?,?) ON CONFLICT(receipt_id) DO UPDATE SET "
+            "owner_uid=excluded.owner_uid, transaction_key=excluded.transaction_key, "
+            "analysis_json=excluded.analysis_json",
+            (receipt_id, owner, key, encoded),
+        )
+        con.execute(
+            "INSERT INTO cwb_dedup_uploads VALUES (?,?,?,NULL,NULL) ON CONFLICT(owner_uid, source_hash) "
+            "DO UPDATE SET receipt_id=excluded.receipt_id, claim_token=NULL, started_at=NULL",
+            (owner, source_hash, receipt_id),
+        )
+    return {"success": True, "message": "정밀 분석 결과로 영수증을 다시 저장했습니다.",
+            "receipt_id": receipt_id, "analysis_result": analysis, "parsed_data": analysis,
+            "duplicate_receipt": None, "is_duplicate": False}

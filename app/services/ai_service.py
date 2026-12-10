@@ -257,7 +257,18 @@ def _image_part(image_path: str) -> types.Part:
 
 
 RETRY_DELAYS_SECONDS = (2, 5)
+# The precise model thinks longer: one call may take up to 110 s, so it gets a
+# single retry to stay inside the upload lease (receipt_dedup.LEASE_SECONDS).
+PRECISE_TIMEOUT_MS = 110_000
+PRECISE_RETRY_DELAYS_SECONDS = (3,)
+PRECISE_GENERATION_CONFIG = GENERATION_CONFIG.model_copy(
+    update={"http_options": types.HttpOptions(timeout=PRECISE_TIMEOUT_MS)}
+)
 AI_BUSY_MESSAGE = "AI 서버가 일시적으로 혼잡합니다. 잠시 후 다시 시도해 주세요."
+AI_QUOTA_MESSAGE = (
+    "AI 사용량 한도에 도달했습니다. 잠시 후 다시 시도하거나, "
+    "정밀 분석 대신 일반 분석을 이용해 주세요."
+)
 
 
 def _is_temporary_overload(error: Exception) -> bool:
@@ -265,16 +276,26 @@ def _is_temporary_overload(error: Exception) -> bool:
     return isinstance(error, genai_errors.ServerError) or code in (429, 503)
 
 
-def _generate(client: genai.Client, **request):
-    """Call Gemini, retrying briefly when Google reports temporary overload (503/429)."""
-    for delay in (*RETRY_DELAYS_SECONDS, None):
+def _generate(client: genai.Client, *, precise: bool = False, **request):
+    """Call Gemini, retrying briefly when Google reports temporary overload (503/429).
+
+    precise=True switches to the "정밀 분석" model with a longer time limit.
+    """
+    if precise:
+        request["model"] = settings.GEMINI_PRECISE_MODEL
+        request["config"] = PRECISE_GENERATION_CONFIG
+    delays = PRECISE_RETRY_DELAYS_SECONDS if precise else RETRY_DELAYS_SECONDS
+    for delay in (*delays, None):
         try:
             return client.models.generate_content(**request)
         except genai_errors.APIError as error:
             if not _is_temporary_overload(error):
                 raise
             if delay is None:
-                logger.warning("Gemini overloaded after retries (%s)", getattr(error, "code", ""))
+                code = getattr(error, "code", "")
+                logger.warning("Gemini unavailable after retries (%s)", code)
+                if code == 429:
+                    raise HTTPException(status_code=429, detail=AI_QUOTA_MESSAGE) from None
                 raise HTTPException(status_code=503, detail=AI_BUSY_MESSAGE) from None
             time.sleep(delay)
 
@@ -314,6 +335,8 @@ def normalize_card_fields(analysis_result: Dict) -> Dict:
 def analyze_receipt_image(
     image_path: str,
     timings: Optional[Dict[str, float]] = None,
+    *,
+    precise: bool = False,
 ) -> Dict:
     """
     Google Gemini API를 사용하여 영수증 이미지를 분석합니다.
@@ -352,6 +375,7 @@ def analyze_receipt_image(
             model=settings.GEMINI_MODEL,
             contents=[image_part, user_prompt],
             config=GENERATION_CONFIG,
+            precise=precise,
         )
         timings["gemini_api_ms"] = round(
             (perf_counter() - gemini_started) * 1000,
@@ -395,6 +419,8 @@ def analyze_receipt_image(
 def analyze_receipt_pdf(
     pdf_path: str,
     timings: Optional[Dict[str, float]] = None,
+    *,
+    precise: bool = False,
 ) -> Dict:
     """Google Gemini API를 사용하여 PDF 영수증을 분석합니다."""
     try:
@@ -420,6 +446,7 @@ def analyze_receipt_pdf(
                 RECEIPT_ANALYSIS_PROMPT,
             ],
             config=GENERATION_CONFIG,
+            precise=precise,
         )
         timings["gemini_api_ms"] = round(
             (perf_counter() - gemini_started) * 1000,
@@ -445,6 +472,8 @@ def analyze_receipt_pdf(
 def analyze_receipt_multi(
     file_paths: List[str],
     timings: Optional[Dict[str, float]] = None,
+    *,
+    precise: bool = False,
 ) -> Dict:
     """영수증과 구매목록을 Gemini에 함께 전달하여 분석합니다."""
     try:
@@ -475,6 +504,7 @@ def analyze_receipt_multi(
             model=settings.GEMINI_MODEL,
             contents=contents,
             config=GENERATION_CONFIG,
+            precise=precise,
         )
         timings["gemini_api_ms"] = round(
             (perf_counter() - gemini_started) * 1000,

@@ -42,6 +42,8 @@ async def analyze_receipt(
     request: Request,
     file: UploadFile = File(...),
     force_save: bool = False,
+    precise: bool = False,
+    replace_receipt_id: Optional[int] = Query(default=None, ge=1),
     user: dict = Depends(get_current_user)
 ):
     """
@@ -77,6 +79,8 @@ async def analyze_receipt(
         user_id,
         timings=timings,
         force_save=force_save,
+        precise=precise,
+        replace_receipt_id=replace_receipt_id,
     )
     
     return ReceiptAnalysisResponse(**result)
@@ -87,6 +91,8 @@ async def analyze_receipt_multi(
     request: Request,
     files: List[UploadFile] = File(...),
     force_save: bool = False,
+    precise: bool = False,
+    replace_receipt_id: Optional[int] = Query(default=None, ge=1),
     user: dict = Depends(get_current_user),
 ):
     """영수증과 구매목록 파일을 함께 업로드하여 분석합니다."""
@@ -113,6 +119,8 @@ async def analyze_receipt_multi(
         user_id,
         timings=timings,
         force_save=force_save,
+        precise=precise,
+        replace_receipt_id=replace_receipt_id,
     )
     return ReceiptAnalysisResponse(**result)
 

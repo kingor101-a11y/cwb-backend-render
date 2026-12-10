@@ -15,6 +15,7 @@ from app.services.sqlite_receipt_service import (
     find_duplicate_receipt,
     insert_analysis_result,
     list_receipts as list_sqlite_receipts,
+    update_analysis_result,
 )
 from app.services.sqlite_receipt_service import normalize_receipt_date, ReceiptDateRequired
 from app.services.subscription_service import consume_receipt_attempt
@@ -30,7 +31,33 @@ def _mock_result():
                                "reason": "로컬 디버그 모드의 기본 응답입니다."}, "items": []}
 
 
-async def _process(files, user_id, timings, *, combined, force_save=False):
+def _analyze(analysis_paths, timings, *, combined, precise):
+    """Run the AI and return a validated analysis (never guesses a missing date)."""
+    if combined and len(analysis_paths) > 1:
+        analysis = analyze_receipt_multi([str(p) for p in analysis_paths], timings=timings, precise=precise)
+    elif Path(analysis_paths[0]).suffix.lower() == ".pdf":
+        analysis = analyze_receipt_pdf(str(analysis_paths[0]), timings=timings, precise=precise)
+    else:
+        analysis = analyze_receipt_image(str(analysis_paths[0]), timings=timings, precise=precise)
+    # Reject missing/invalid dates before validation/storage; never guess today's date.
+    if isinstance(analysis, dict) and isinstance(analysis.get("receipt_info"), dict):
+        info = analysis["receipt_info"]
+        receipt_date = normalize_receipt_date(info.get("date"))
+        if receipt_date is None:
+            raise ReceiptDateRequired()
+        analysis = {**analysis, "receipt_info": {**info, "date": receipt_date}}
+    # Reject malformed AI output before it can create a ledger entry.
+    return ReceiptAnalysisResult.model_validate(analysis).model_dump(mode="json")
+
+
+async def _process(files, user_id, timings, *, combined, force_save=False,
+                   precise=False, replace_receipt_id=None):
+    """Analyze uploaded files and save the receipt.
+
+    precise: use the "정밀 분석" model. replace_receipt_id: re-analysis of a saved
+    receipt, which is overwritten instead of adding a new one. A precise run on a
+    photo that is already saved also refreshes that receipt.
+    """
     paths = []
     source_hash = token = None
     timings = timings if timings is not None else {}
@@ -53,31 +80,28 @@ async def _process(files, user_id, timings, *, combined, force_save=False):
             if fingerprint not in seen_hashes:
                 analysis_paths.append(path)
                 seen_hashes.add(fingerprint)
-        token, existing = dedup.claim(
-            user_id,
-            source_hash,
-            force_save=force_save,
-        )
-        if existing:
-            return existing
+        if replace_receipt_id is None:
+            token, existing = dedup.claim(
+                user_id,
+                source_hash,
+                force_save=force_save,
+            )
+            if existing:
+                saved = existing.get("duplicate_receipt") or {}
+                if not (precise and saved.get("id")):
+                    return existing
+                # Precise run on an already-saved photo: refresh that receipt.
+                replace_receipt_id = int(saved["id"])
 
         consume_receipt_attempt(user_id)
-        if combined and len(analysis_paths) > 1:
-            analysis = analyze_receipt_multi([str(p) for p in analysis_paths], timings=timings)
-        elif Path(analysis_paths[0]).suffix.lower() == ".pdf":
-            analysis = analyze_receipt_pdf(str(analysis_paths[0]), timings=timings)
-        else:
-            analysis = analyze_receipt_image(str(analysis_paths[0]), timings=timings)
-        # Reject missing/invalid dates before validation/storage; never guess today's date.
-        if isinstance(analysis, dict) and isinstance(analysis.get("receipt_info"), dict):
-            info = analysis["receipt_info"]
-            receipt_date = normalize_receipt_date(info.get("date"))
-            if receipt_date is None:
-                raise ReceiptDateRequired()
-            analysis = {**analysis, "receipt_info": {**info, "date": receipt_date}}
-        # Reject malformed AI output before it can create a ledger entry.
-        analysis = ReceiptAnalysisResult.model_validate(analysis).model_dump(mode="json")
+        analysis = _analyze(analysis_paths, timings, combined=combined, precise=precise)
         started = perf_counter()
+        if replace_receipt_id is not None:
+            result = dedup.replace_analysis(
+                user_id, replace_receipt_id, source_hash, analysis, update_analysis_result
+            )
+            timings["receipts_db_save_ms"] = round((perf_counter() - started) * 1000, 2)
+            return result
         result = dedup.finish(
             user_id,
             source_hash,
@@ -89,6 +113,8 @@ async def _process(files, user_id, timings, *, combined, force_save=False):
         )
         timings["receipts_db_save_ms"] = round((perf_counter() - started) * 1000, 2)
         return result
+    except dedup.ReceiptNotFound:
+        raise HTTPException(status_code=404, detail="다시 분석할 영수증을 찾을 수 없습니다.") from None
     except dedup.UploadInProgress:
         raise HTTPException(status_code=409, detail="같은 영수증을 분석하고 있습니다. 1~2분 뒤 다시 시도하면 결과를 볼 수 있어요.") from None
     except ReceiptDateRequired:
@@ -114,19 +140,25 @@ async def _process(files, user_id, timings, *, combined, force_save=False):
 
 async def upload_and_analyze_receipt(file: UploadFile, user_id: str,
                                      timings: Optional[Dict[str, float]] = None,
-                                     force_save: bool = False) -> Dict:
+                                     force_save: bool = False,
+                                     precise: bool = False,
+                                     replace_receipt_id: Optional[int] = None) -> Dict:
     return await _process(
-        [file], user_id, timings, combined=False, force_save=force_save
+        [file], user_id, timings, combined=False, force_save=force_save,
+        precise=precise, replace_receipt_id=replace_receipt_id,
     )
 
 
 async def upload_and_analyze_receipts(files: List[UploadFile], user_id: str,
                                      timings: Optional[Dict[str, float]] = None,
-                                     force_save: bool = False) -> Dict:
+                                     force_save: bool = False,
+                                     precise: bool = False,
+                                     replace_receipt_id: Optional[int] = None) -> Dict:
     if not 2 <= len(files) <= 3:
         raise HTTPException(status_code=400, detail="영수증과 구매목록을 포함해 2~3개 파일을 올려주세요.")
     return await _process(
-        files, user_id, timings, combined=True, force_save=force_save
+        files, user_id, timings, combined=True, force_save=force_save,
+        precise=precise, replace_receipt_id=replace_receipt_id,
     )
 
 
