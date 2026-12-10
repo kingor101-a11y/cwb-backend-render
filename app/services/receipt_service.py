@@ -116,7 +116,7 @@ async def _process(files, user_id, timings, *, combined, force_save=False,
     except dedup.ReceiptNotFound:
         raise HTTPException(status_code=404, detail="다시 분석할 영수증을 찾을 수 없습니다.") from None
     except dedup.UploadInProgress:
-        raise HTTPException(status_code=409, detail="같은 영수증을 분석하고 있습니다. 1~2분 뒤 다시 시도하면 결과를 볼 수 있어요.") from None
+        raise HTTPException(status_code=409, detail="같은 영수증을 분석하고 있습니다. 15초 뒤 다시 시도해 주세요.") from None
     except ReceiptDateRequired:
         raise HTTPException(
             status_code=422,

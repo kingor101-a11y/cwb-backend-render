@@ -100,6 +100,11 @@ ACCURACY_RULES = """
    - 장비 수리·부품 교체 → 수선비
    - 그 외 → 기타
 8. date 는 YYYY-MM-DD, biz_number 는 영수증에 있으면 000-00-00000 형식으로 쓴다.
+9. 중복 판정용 식별 정보를 영수증에 보이는 그대로 옮긴다(추측 금지, 없으면 빈 문자열).
+   - approval_number: 카드 승인번호.
+   - order_number: '주문번호', '주문 ID', 'ORDER NO' 등 주문 식별값. 대소문자·하이픈·영문을
+     그대로 둔다. 승인번호, 영수증 번호, 가맹점번호, 사업자번호와 혼동하지 않는다.
+   - payment_time: 결제 시각을 초까지 보이면 HH:MM:SS, 분까지만 보이면 HH:MM 으로 쓴다.
 """
 
 RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES
@@ -136,6 +141,7 @@ RECEIPT_RESPONSE_SCHEMA = {
                 "card_company": _string("영수증에 명확히 표시된 카드사명, 없으면 빈 문자열"),
                 "card_number": _string("마스킹 카드번호, 없으면 빈 문자열"),
                 "approval_number": _string("카드 승인번호, 없으면 빈 문자열"),
+                "order_number": _string("주문번호/주문 ID, 없으면 빈 문자열"),
                 "payment_time": _string("결제 시각 HH:MM 또는 HH:MM:SS, 없으면 빈 문자열"),
                 "transaction_type": _string(
                     "거래 유형", enum=["purchase", "cancel", "refund", "unknown"]
@@ -144,7 +150,7 @@ RECEIPT_RESPONSE_SCHEMA = {
             "required": [
                 "store_name", "biz_number", "date", "total_amount", "supply_value", "vat",
                 "tax_exempt_amount", "payment_method", "card_company", "card_number",
-                "approval_number", "payment_time", "transaction_type",
+                "approval_number", "order_number", "payment_time", "transaction_type",
             ],
         },
         "classification": {

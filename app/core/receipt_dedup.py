@@ -8,10 +8,13 @@ import re
 import time
 from uuid import uuid4
 
-# How long an unfinished upload blocks a retry of the same file. It must outlast
-# one analysis (Gemini is capped at 60 s per call, with 2 short retries), but stay
-# short so a crashed or abandoned request does not block the user for long.
-LEASE_SECONDS = 4 * 60
+# How long an unfinished upload blocks a retry of the same file ("처리 중"). Kept
+# short so a crashed, abandoned or slow request never locks the user out for long.
+# A later request may take over an expired claim while the first is still
+# analyzing; finish() then rejects the first one (its claim token is gone), so the
+# same photo is still saved at most once. The app also disables the button while
+# a request is running, so a takeover only happens on a deliberate retry.
+LEASE_SECONDS = 15
 
 
 class UploadInProgress(Exception):

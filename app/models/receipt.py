@@ -36,6 +36,7 @@ class ReceiptInfo(BaseModel):
     card_company: str = Field(default="", description="카드사")
     card_number: str = Field(default="", description="마스킹 카드번호")
     approval_number: str = Field(default="", description="영수증에 인쇄된 승인번호")
+    order_number: str = Field(default="", description="영수증에 인쇄된 주문번호")
     payment_time: str = Field(default="", description="표시된 결제 시각 HH:MM 또는 HH:MM:SS")
     transaction_type: str = Field(default="unknown", description="purchase/cancel/refund/unknown")
 
