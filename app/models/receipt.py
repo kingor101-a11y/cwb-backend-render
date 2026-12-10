@@ -58,6 +58,9 @@ class ReceiptAnalysisResult(BaseModel):
 class ReceiptAnalysisResponse(BaseModel):
     """영수증 분석 응답 모델"""
     is_duplicate: bool = Field(default=False, description="기존 영수증 재사용 여부")
+    duplicate_kind: Optional[str] = Field(
+        None, description="identifier(승인/주문번호 일치, 저장 차단) / similar / same_photo"
+    )
     success: bool = Field(..., description="성공 여부")
     message: str = Field(..., description="응답 메시지")
     receipt_id: Optional[int] = Field(None, description="저장된 영수증 ID")

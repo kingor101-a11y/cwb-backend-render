@@ -129,14 +129,23 @@ def _duplicate_receipt(row):
     }
 
 
-def _duplicate_warning(duplicate_receipt, parsed_data):
+BLOCKED_DUPLICATE_MESSAGE = "이미 등록된 영수증입니다 (승인번호/주문번호 일치)"
+
+
+def _duplicate_warning(duplicate_receipt, parsed_data, kind="similar"):
+    """kind: "similar" (may be a re-upload; the user may still save it),
+    "same_photo" (this exact file was saved) or "identifier" (same approval or
+    order number: blocked, never saved again)."""
+    blocked = kind == "identifier"
     return {
         "success": True,
-        "message": "이미 저장된 것으로 보이는 영수증입니다. 확인 후 강제 저장해 주세요.",
+        "message": BLOCKED_DUPLICATE_MESSAGE if blocked
+        else "이미 저장된 것으로 보이는 영수증입니다. 확인 후 강제 저장해 주세요.",
         "receipt_id": None,
         "analysis_result": parsed_data,
         "parsed_data": parsed_data,
         "is_duplicate": True,
+        "duplicate_kind": kind,
         "duplicate_receipt": duplicate_receipt,
     }
 
@@ -157,7 +166,7 @@ def _existing(con, owner, receipt_id):
     old_summary = ", ".join(str(item["name"]) for item in result.get("items", [])[:5] if item.get("name"))
     if row["item_summary"] is not None and row["item_summary"] != old_summary:
         result["items"] = [{"name": row["item_summary"], "price": 0, "is_tax_free": False}]
-    return _duplicate_warning(_duplicate_receipt(row), result)
+    return _duplicate_warning(_duplicate_receipt(row), result, "same_photo")
 
 
 def claim(owner, source_hash, path=None, *, force_save=False):
@@ -201,8 +210,13 @@ def finish(
     *,
     force_save=False,
     find_duplicate=None,
+    find_identifier_match=None,
 ):
-    """Serialize identity lookup + receipt + metadata insert in one SQLite transaction."""
+    """Serialize identity lookup + receipt + metadata insert in one SQLite transaction.
+
+    A receipt with the same approval/order number as a saved one is blocked even
+    with force_save; other duplicates are warnings the user may override.
+    """
     _uid(owner)
     key = transaction_key(analysis)
     with closing(_connect(path)) as con, con:
@@ -211,9 +225,14 @@ def finish(
                             "AND claim_token=? AND receipt_id IS NULL", (owner, source_hash, token)).fetchone()
         if not valid:
             raise UploadInProgress()
+        blocked = (
+            find_identifier_match(con, analysis, user_id=owner)
+            if find_identifier_match is not None
+            else None
+        )
         duplicate = (
             find_duplicate(con, analysis, user_id=owner)
-            if find_duplicate is not None and not force_save
+            if find_duplicate is not None and not force_save and blocked is None
             else None
         )
         match = (
@@ -222,12 +241,21 @@ def finish(
                 "WHERE owner_uid=? AND transaction_key=?",
                 (owner, key),
             ).fetchone()
-            if key and not force_save and duplicate is None
+            if key and not force_save and duplicate is None and blocked is None
             else None
         )
-        if duplicate is not None:
+        if blocked is not None:
+            # Point this photo at the saved receipt so a re-upload is recognized.
+            rid = blocked["id"]
+            response = _duplicate_warning(blocked, analysis, "identifier")
+        elif duplicate is not None:
             rid = duplicate["id"]
-            encoded = json.dumps(analysis, ensure_ascii=False, allow_nan=False)
+            # The match is only "possibly the same receipt", so the new photo's
+            # approval/order numbers must not be pinned on the old row: that
+            # would turn a later "save anyway" into a hard identifier block.
+            unnumbered = {**analysis, "receipt_info": {
+                **analysis.get("receipt_info", {}), "approval_number": "", "order_number": ""}}
+            encoded = json.dumps(unnumbered, ensure_ascii=False, allow_nan=False)
             metadata_exists = con.execute(
                 "SELECT 1 FROM cwb_dedup_records WHERE receipt_id=? AND owner_uid=?",
                 (rid, owner),
@@ -249,7 +277,7 @@ def finish(
             if row is None:
                 raise ValueError("Dedup record ownership mismatch")
             rid = int(row["id"])
-            response = _duplicate_warning(_duplicate_receipt(row), analysis)
+            response = _duplicate_warning(_duplicate_receipt(row), analysis, "identifier")
         else:
             # Serialization/validation must succeed before any new ledger row is committed.
             encoded = json.dumps(analysis, ensure_ascii=False, allow_nan=False)
@@ -266,7 +294,8 @@ def finish(
         return response
 
 
-def replace_analysis(owner, receipt_id, source_hash, analysis, update_receipt, path=None):
+def replace_analysis(owner, receipt_id, source_hash, analysis, update_receipt, path=None,
+                     *, find_identifier_match=None):
     """Re-analysis (e.g. "정밀 분석"): overwrite a saved receipt instead of adding one.
 
     The receipt row, its stored analysis/transaction key and the photo's upload
@@ -278,6 +307,16 @@ def replace_analysis(owner, receipt_id, source_hash, analysis, update_receipt, p
     encoded = json.dumps(analysis, ensure_ascii=False, allow_nan=False)
     with closing(_connect(path)) as con, con:
         con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT 1 FROM receipts WHERE id=? AND owner_uid=?",
+                       (receipt_id, owner)).fetchone() is None:
+            raise ReceiptNotFound()
+        if find_identifier_match is not None:
+            # The receipt being re-read is excluded, so it can be overwritten;
+            # another receipt with the same number must not be duplicated.
+            other = find_identifier_match(con, analysis, user_id=owner,
+                                          exclude_receipt_id=receipt_id)
+            if other is not None:
+                return _duplicate_warning(other, analysis, "identifier")
         if not update_receipt(con, receipt_id, analysis, user_id=owner):
             raise ReceiptNotFound()
         if key:

@@ -114,21 +114,20 @@ def _normalize_payment_time(value: Any) -> str:
     return f"{hhmm}:{match.group(3)}" if match.group(3) else hhmm
 
 
-def _same_transaction_by_identifiers(incoming: tuple, existing: tuple) -> Optional[bool]:
-    """Decide by approval number, else order number, when both receipts have it.
-
-    Returns True (same transaction), False (different receipts, never a
-    duplicate) or None when there is no identifier on both sides to compare.
-    """
-    for incoming_id, existing_id in zip(incoming[:2], existing[:2]):
-        if incoming_id and existing_id:
-            return incoming_id == existing_id
-    return None
+def _has_identifiers(ids: tuple) -> bool:
+    """True when an approval number or an order number is known."""
+    return bool(ids[0] or ids[1])
 
 
-def _payment_minutes_differ(a: str, b: str) -> bool:
-    """HH:MM comparison; unknown when either receipt has no time."""
-    return bool(a and b) and a[:5] != b[:5]
+def _duplicate_summary(row) -> Dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "date": row["date"],
+        "store_name": row["store_name"],
+        "biz_number": row["biz_number"],
+        "total_amount": row["total_amount"],
+        "item_summary": row["item_summary"],
+    }
 
 
 def _receipt_identifiers(info: Any) -> tuple:
@@ -149,22 +148,59 @@ def _recorded_identifiers(analysis_json: Any) -> tuple:
     return _receipt_identifiers(info)
 
 
+def find_identifier_match(
+    connection,
+    analysis_result,
+    *,
+    user_id: str,
+    exclude_receipt_id: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Saved receipt of this owner with the same approval OR order number.
+
+    Numbers are compared without spaces/hyphens and case. The date, amount and
+    store do not matter: the same number means the same transaction, which is
+    never saved twice. exclude_receipt_id leaves out the receipt being
+    re-analyzed so it can be overwritten.
+    """
+    require_uid(user_id)
+    approval, order, _ = _receipt_identifiers(analysis_result.get("receipt_info", {}))
+    if not (approval or order) or "cwb_dedup_records" not in table_names(connection):
+        return None
+    connection.row_factory = sqlite3.Row
+    rows = connection.execute(
+        """
+        SELECT r.id, r.date, r.store_name, r.biz_number, r.total_amount, r.item_summary,
+               d.analysis_json
+        FROM receipts r
+        JOIN cwb_dedup_records d ON d.receipt_id = r.id AND d.owner_uid = r.owner_uid
+        WHERE r.owner_uid = ?
+        ORDER BY r.id ASC
+        """,
+        (user_id,),
+    ).fetchall()
+    for row in rows:
+        if exclude_receipt_id is not None and int(row["id"]) == int(exclude_receipt_id):
+            continue
+        existing_approval, existing_order, _ = _recorded_identifiers(row["analysis_json"])
+        if (approval and approval == existing_approval) or (order and order == existing_order):
+            return _duplicate_summary(row)
+    return None
+
+
 def find_duplicate_receipt(
     connection,
     analysis_result,
     *,
     user_id: str,
 ) -> Optional[Dict[str, Any]]:
-    """Find the oldest matching receipt without writing to the database.
+    """Possible re-upload of an older receipt (a warning, not a block).
 
-    Only receipts with the same date and total are candidates. Then:
-    1. If both receipts show a card approval number (or, failing that, an order
-       number), that alone decides: same number = duplicate, different number =
-       a separate purchase, never warned about.
-    2. Otherwise (no identifier to compare) they are duplicates only when the
-       payment time (HH:MM) and the vendor also match. The vendor is the
-       business number when both have one, else the normalized store name.
-       A missing time on either side cannot rule a duplicate out.
+    Same approval/order numbers are handled by find_identifier_match. Here, two
+    receipts that both carry an approval or order number are never warned
+    about: if the numbers differed they are separate purchases even with the
+    same date, total and store. Only when one side has no number at all (e.g.
+    receipts saved before numbers were stored) do date + total + vendor decide.
+    The vendor is the business number when both have one, else the store name.
     """
     require_uid(user_id)
     info = analysis_result.get("receipt_info", {})
@@ -199,25 +235,16 @@ def find_duplicate_receipt(
         if _duplicate_amount(row["total_amount"]) != amount:
             continue
         existing_ids = _recorded_identifiers(row["analysis_json"])
-        same = _same_transaction_by_identifiers(incoming_ids, existing_ids)
-        if same is None:
-            if _payment_minutes_differ(incoming_ids[2], existing_ids[2]):
-                continue
-            existing_biz = normalize_duplicate_biz_number(row["biz_number"])
-            if incoming_biz and existing_biz:
-                same = incoming_biz == existing_biz
-            else:
-                existing_store = normalize_duplicate_store_name(row["store_name"])
-                same = bool(incoming_store) and incoming_store == existing_store
-        if same:
-            return {
-                "id": int(row["id"]),
-                "date": row["date"],
-                "store_name": row["store_name"],
-                "biz_number": row["biz_number"],
-                "total_amount": row["total_amount"],
-                "item_summary": row["item_summary"],
-            }
+        if _has_identifiers(incoming_ids) and _has_identifiers(existing_ids):
+            continue
+        existing_biz = normalize_duplicate_biz_number(row["biz_number"])
+        if incoming_biz and existing_biz:
+            same_vendor = incoming_biz == existing_biz
+        else:
+            existing_store = normalize_duplicate_store_name(row["store_name"])
+            same_vendor = bool(incoming_store) and incoming_store == existing_store
+        if same_vendor:
+            return _duplicate_summary(row)
     return None
 
 

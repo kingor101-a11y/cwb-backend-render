@@ -13,6 +13,7 @@ from app.utils.file_handler import delete_file_safely, save_uploaded_file
 from app.utils.excel_generator import create_receipt_excel
 from app.services.sqlite_receipt_service import (
     find_duplicate_receipt,
+    find_identifier_match,
     insert_analysis_result,
     list_receipts as list_sqlite_receipts,
     update_analysis_result,
@@ -98,7 +99,8 @@ async def _process(files, user_id, timings, *, combined, force_save=False,
         started = perf_counter()
         if replace_receipt_id is not None:
             result = dedup.replace_analysis(
-                user_id, replace_receipt_id, source_hash, analysis, update_analysis_result
+                user_id, replace_receipt_id, source_hash, analysis, update_analysis_result,
+                find_identifier_match=find_identifier_match,
             )
             timings["receipts_db_save_ms"] = round((perf_counter() - started) * 1000, 2)
             return result
@@ -110,6 +112,7 @@ async def _process(files, user_id, timings, *, combined, force_save=False,
             insert_analysis_result,
             force_save=force_save,
             find_duplicate=find_duplicate_receipt,
+            find_identifier_match=find_identifier_match,
         )
         timings["receipts_db_save_ms"] = round((perf_counter() - started) * 1000, 2)
         return result
