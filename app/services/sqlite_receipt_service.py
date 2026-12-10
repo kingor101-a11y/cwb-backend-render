@@ -114,13 +114,21 @@ def _normalize_payment_time(value: Any) -> str:
     return f"{hhmm}:{match.group(3)}" if match.group(3) else hhmm
 
 
-def _payment_times_differ(a: str, b: str) -> bool:
-    """Compare to the second when both receipts print seconds, else to the minute."""
-    if not a or not b:
-        return False
-    if len(a) == len(b) == 8:
-        return a != b
-    return a[:5] != b[:5]
+def _same_transaction_by_identifiers(incoming: tuple, existing: tuple) -> Optional[bool]:
+    """Decide by approval number, else order number, when both receipts have it.
+
+    Returns True (same transaction), False (different receipts, never a
+    duplicate) or None when there is no identifier on both sides to compare.
+    """
+    for incoming_id, existing_id in zip(incoming[:2], existing[:2]):
+        if incoming_id and existing_id:
+            return incoming_id == existing_id
+    return None
+
+
+def _payment_minutes_differ(a: str, b: str) -> bool:
+    """HH:MM comparison; unknown when either receipt has no time."""
+    return bool(a and b) and a[:5] != b[:5]
 
 
 def _receipt_identifiers(info: Any) -> tuple:
@@ -149,12 +157,14 @@ def find_duplicate_receipt(
 ) -> Optional[Dict[str, Any]]:
     """Find the oldest matching receipt without writing to the database.
 
-    A business number is authoritative only when both sides have one. If
-    either side is missing it, the normalized store name is used instead.
-    Same date + amount + vendor is not enough on its own: when both receipts
-    show a card approval number, an order number or a payment time and they
-    differ, they are separate purchases (e.g. two identical orders on the same
-    day). Times are compared to the second when both receipts print seconds.
+    Only receipts with the same date and total are candidates. Then:
+    1. If both receipts show a card approval number (or, failing that, an order
+       number), that alone decides: same number = duplicate, different number =
+       a separate purchase, never warned about.
+    2. Otherwise (no identifier to compare) they are duplicates only when the
+       payment time (HH:MM) and the vendor also match. The vendor is the
+       business number when both have one, else the normalized store name.
+       A missing time on either side cannot rule a duplicate out.
     """
     require_uid(user_id)
     info = analysis_result.get("receipt_info", {})
@@ -165,7 +175,7 @@ def find_duplicate_receipt(
 
     incoming_biz = normalize_duplicate_biz_number(info.get("biz_number"))
     incoming_store = normalize_duplicate_store_name(info.get("store_name"))
-    incoming_approval, incoming_order, incoming_time = _receipt_identifiers(info)
+    incoming_ids = _receipt_identifiers(info)
     connection.row_factory = sqlite3.Row
     # Approval/order numbers and time live in the analysis kept for each receipt.
     has_records = "cwb_dedup_records" in table_names(connection)
@@ -188,20 +198,18 @@ def find_duplicate_receipt(
     for row in rows:
         if _duplicate_amount(row["total_amount"]) != amount:
             continue
-        existing_approval, existing_order, existing_time = _recorded_identifiers(row["analysis_json"])
-        if incoming_approval and existing_approval and incoming_approval != existing_approval:
-            continue
-        if incoming_order and existing_order and incoming_order != existing_order:
-            continue
-        if _payment_times_differ(incoming_time, existing_time):
-            continue
-        existing_biz = normalize_duplicate_biz_number(row["biz_number"])
-        if incoming_biz and existing_biz:
-            vendor_matches = incoming_biz == existing_biz
-        else:
-            existing_store = normalize_duplicate_store_name(row["store_name"])
-            vendor_matches = bool(incoming_store) and incoming_store == existing_store
-        if vendor_matches:
+        existing_ids = _recorded_identifiers(row["analysis_json"])
+        same = _same_transaction_by_identifiers(incoming_ids, existing_ids)
+        if same is None:
+            if _payment_minutes_differ(incoming_ids[2], existing_ids[2]):
+                continue
+            existing_biz = normalize_duplicate_biz_number(row["biz_number"])
+            if incoming_biz and existing_biz:
+                same = incoming_biz == existing_biz
+            else:
+                existing_store = normalize_duplicate_store_name(row["store_name"])
+                same = bool(incoming_store) and incoming_store == existing_store
+        if same:
             return {
                 "id": int(row["id"]),
                 "date": row["date"],
