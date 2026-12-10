@@ -8,7 +8,10 @@ import re
 import time
 from uuid import uuid4
 
-LEASE_SECONDS = 30 * 60
+# How long an unfinished upload blocks a retry of the same file. It must outlast
+# one analysis (Gemini is capped at 60 s per call, with 2 short retries), but stay
+# short so a crashed or abandoned request does not block the user for long.
+LEASE_SECONDS = 4 * 60
 
 
 class UploadInProgress(Exception):

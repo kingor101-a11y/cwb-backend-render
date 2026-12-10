@@ -90,7 +90,7 @@ async def _process(files, user_id, timings, *, combined, force_save=False):
         timings["receipts_db_save_ms"] = round((perf_counter() - started) * 1000, 2)
         return result
     except dedup.UploadInProgress:
-        raise HTTPException(status_code=409, detail="같은 영수증을 처리 중입니다. 잠시 후 다시 시도해 주세요.") from None
+        raise HTTPException(status_code=409, detail="같은 영수증을 분석하고 있습니다. 1~2분 뒤 다시 시도하면 결과를 볼 수 있어요.") from None
     except ReceiptDateRequired:
         raise HTTPException(
             status_code=422,

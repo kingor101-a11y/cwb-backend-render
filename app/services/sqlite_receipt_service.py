@@ -2,6 +2,7 @@
 
 import calendar
 from copy import copy
+import json
 import re
 import sqlite3
 from datetime import date, datetime
@@ -99,6 +100,24 @@ def _duplicate_amount(value: Any) -> Optional[Decimal]:
     return amount if amount.is_finite() else None
 
 
+def _normalize_approval(value: Any) -> str:
+    return re.sub(r"[\s-]", "", str(value or "")).upper()
+
+
+def _normalize_payment_time(value: Any) -> str:
+    """Compare to the minute: one receipt may print seconds and another not."""
+    match = re.match(r"^\s*(\d{1,2}):(\d{2})", str(value or ""))
+    return f"{int(match.group(1)):02d}:{match.group(2)}" if match else ""
+
+
+def _recorded_approval_and_time(analysis_json: Any) -> tuple:
+    try:
+        info = json.loads(analysis_json or "{}").get("receipt_info") or {}
+    except (TypeError, ValueError, AttributeError):
+        return "", ""
+    return _normalize_approval(info.get("approval_number")), _normalize_payment_time(info.get("payment_time"))
+
+
 def find_duplicate_receipt(
     connection,
     analysis_result,
@@ -109,6 +128,9 @@ def find_duplicate_receipt(
 
     A business number is authoritative only when both sides have one. If
     either side is missing it, the normalized store name is used instead.
+    Same date + amount + vendor is not enough on its own: when both receipts
+    show a card approval number or payment time and they differ, they are
+    separate purchases (e.g. two identical orders on the same day).
     """
     require_uid(user_id)
     info = analysis_result.get("receipt_info", {})
@@ -119,19 +141,34 @@ def find_duplicate_receipt(
 
     incoming_biz = normalize_duplicate_biz_number(info.get("biz_number"))
     incoming_store = normalize_duplicate_store_name(info.get("store_name"))
+    incoming_approval = _normalize_approval(info.get("approval_number"))
+    incoming_time = _normalize_payment_time(info.get("payment_time"))
     connection.row_factory = sqlite3.Row
+    # The approval number and time live in the analysis kept for each receipt.
+    has_records = "cwb_dedup_records" in table_names(connection)
+    analysis_column = "d.analysis_json" if has_records else "NULL"
+    records_join = (
+        "LEFT JOIN cwb_dedup_records d ON d.receipt_id = r.id AND d.owner_uid = r.owner_uid"
+        if has_records else ""
+    )
     rows = connection.execute(
-        """
-        SELECT id, date, store_name, biz_number, total_amount, item_summary
-        FROM receipts
-        WHERE owner_uid = ? AND substr(date, 1, 10) = ?
-        ORDER BY id ASC
+        f"""
+        SELECT r.id, r.date, r.store_name, r.biz_number, r.total_amount, r.item_summary,
+               {analysis_column} AS analysis_json
+        FROM receipts r {records_join}
+        WHERE r.owner_uid = ? AND substr(r.date, 1, 10) = ?
+        ORDER BY r.id ASC
         """,
         (user_id, receipt_date),
     ).fetchall()
 
     for row in rows:
         if _duplicate_amount(row["total_amount"]) != amount:
+            continue
+        existing_approval, existing_time = _recorded_approval_and_time(row["analysis_json"])
+        if incoming_approval and existing_approval and incoming_approval != existing_approval:
+            continue
+        if incoming_time and existing_time and incoming_time != existing_time:
             continue
         existing_biz = normalize_duplicate_biz_number(row["biz_number"])
         if incoming_biz and existing_biz:

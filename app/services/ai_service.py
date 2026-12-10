@@ -26,6 +26,8 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
+GEMINI_TIMEOUT_MS = 60_000
+
 # Gemini 모델 인스턴스 (싱글톤 패턴)
 _gemini_client: Optional[genai.Client] = None
 
@@ -46,7 +48,11 @@ def get_gemini_model() -> genai.Client:
                 "GOOGLE_API_KEY 환경 변수를 확인하세요."
             )
         
-        _gemini_client = genai.Client(api_key=settings.gemini_api_key)
+        # A stalled call must not hold the upload lease (receipt_dedup.LEASE_SECONDS).
+        _gemini_client = genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        )
     
     return _gemini_client
 
