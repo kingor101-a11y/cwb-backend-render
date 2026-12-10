@@ -1016,6 +1016,79 @@ def add_deemed_tax_to_detail_sheet(ws_detail, exempt_max_row: int) -> int:
     return credit_col
 
 
+def _deemed_tax_results(book, summary_rate_row: int) -> Dict[str, Dict[str, Any]]:
+    """Download-time results of the deemed-tax formulas, keyed by sheet and cell."""
+    summary, exempt, detail = book["요약"], book["면세내역"], book["상세내역"]
+    _, numerator, denominator = _deduction_fraction(summary.cell(summary_rate_row, 2).value)
+
+    def credit(amount):
+        return int((amount * numerator / denominator).quantize(Decimal(1), rounding=ROUND_DOWN))
+
+    exempt_results, by_detail_row = {}, {}
+    eligible_total = Decimal(0)
+    for row in range(2, exempt.max_row + 1):
+        amount = _excel_money(exempt.cell(row, 4).value)
+        eligible = exempt.cell(row, 11).value
+        if amount is not None:
+            row_credit = credit(amount) if eligible == "O" else 0
+            exempt_results[f"L{row}"] = row_credit
+            if eligible == "O":
+                eligible_total += amount
+            by_detail_row.setdefault(exempt.cell(row, 9).value, (eligible, row_credit))
+
+    detail_results = {}
+    if exempt.max_row >= 2:
+        for row in range(2, detail.max_row + 1):
+            exempt_amount = detail.cell(row, 7).value
+            if exempt_amount is None or (type(exempt_amount) in (int, float) and exempt_amount <= 0):
+                eligible, row_credit = "-", 0
+            else:
+                eligible, row_credit = by_detail_row.get(row, ("-", 0))
+            detail_results[f"L{row}"] = eligible
+            detail_results[f"M{row}"] = row_credit
+
+    target = _excel_value(eligible_total)
+    return {
+        "요약": {f"B{summary_rate_row + 1}": target,
+                 f"B{summary_rate_row + 2}": credit(eligible_total)},
+        "면세내역": exempt_results,
+        "상세내역": detail_results,
+    }
+
+
+def _store_formula_results(file_path: Path, sheet_order: List[str], results) -> None:
+    """Write cached formula results so previewers that never recalculate show them.
+
+    openpyxl saves formulas with an empty <v/>; Excel still recalculates on open
+    (fullCalcOnLoad), but mobile/web previews display only the cached value.
+    """
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    def fill(xml: str, values: Dict[str, Any]) -> str:
+        def replace(match):
+            value = values.get(match.group(1))
+            if value is None:
+                return match.group(0)
+            attrs, formula = match.group(2), match.group(3)
+            if isinstance(value, str):
+                return f'<c r="{match.group(1)}"{attrs} t="str">{formula}<v>{escape(value)}</v></c>'
+            return f'<c r="{match.group(1)}"{attrs}>{formula}<v>{value}</v></c>'
+
+        return re.sub(r'<c r="([A-Z]+\d+)"((?: s="\d+")?)>(<f>.*?</f>)<v ?/></c>', replace, xml)
+
+    parts = {f"xl/worksheets/sheet{index}.xml": results[title]
+             for index, title in enumerate(sheet_order, start=1) if title in results}
+    temp_path = file_path.with_suffix(".tmp")
+    with zipfile.ZipFile(file_path) as source, zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as target:
+        for item in source.infolist():
+            data = source.read(item.filename)
+            if item.filename in parts:
+                data = fill(data.decode("utf-8"), parts[item.filename]).encode("utf-8")
+            target.writestr(item, data)
+    temp_path.replace(file_path)
+
+
 def _excel_tax_tables(detail_rows):
     """Snapshot report from recorded amounts, not a tax-deductibility decision."""
     taxable, exempt, review = [], [], []
@@ -1212,6 +1285,9 @@ def create_excel_file(
             writer.book["상세내역"],
             exempt_max_row=exempt_sheet.max_row,
         )
+        formula_results = _deemed_tax_results(writer.book, summary_rate_row)
+        sheet_order = list(writer.book.sheetnames)
+    _store_formula_results(file_path, sheet_order, formula_results)
     return file_path
 
 
