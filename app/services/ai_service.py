@@ -65,8 +65,8 @@ RECEIPT_ANALYSIS_PROMPT = '너는 한국의 세무 전문가다. 영수증 이�
 
 # 문서 종류. 결제 증빙이 아닌 문서(STATEMENT_DOC_TYPES)는 같은 거래의 결제 영수증과
 # 따로 올라오면 지출이 두 번 잡힐 수 있어 중복 확인에서 따로 다룬다.
-DOCUMENT_TYPES = ("영수증", "거래명세서", "세금계산서", "주문내역", "기타")
-STATEMENT_DOC_TYPES = ("거래명세서", "세금계산서", "주문내역")
+DOCUMENT_TYPES = ("영수증", "거래명세서", "세금계산서", "계산서", "주문내역", "기타")
+STATEMENT_DOC_TYPES = ("거래명세서", "세금계산서", "계산서", "주문내역")
 
 # Account codes offered by the app's edit screens; the AI must pick one of these.
 ACCOUNT_CODES = ("재료비", "소모품비", "식비", "차량유지비", "통신비", "수선비", "기타")
@@ -119,12 +119,14 @@ STATEMENT_RULES = """
 
 [거래명세서·주문내역 규칙 - 반드시 지킨다]
 10. document_type: 이 문서가 무엇인지 하나만 쓴다.
-    영수증(카드·현금 영수증, 매출전표, 이체 확인), 거래명세서, 세금계산서, 주문내역(쇼핑몰 주문 화면), 기타.
+    영수증(카드·현금 영수증, 매출전표, 이체 확인), 거래명세서, 세금계산서, 계산서, 주문내역(쇼핑몰 주문 화면), 기타.
+    '전자계산서'·'계산서'(부가세 칸이 없는 면세 계산서)는 계산서, '전자세금계산서'·'세금계산서'는 세금계산서 로 구별한다.
     결제 영수증과 구매목록을 함께 받았으면 영수증 으로 쓴다.
 11. 같은 문서가 '공급자 보관용'과 '공급받는자 보관용'처럼 두 장 이상 찍혀 있으면 한 장만 읽는다.
     품목과 금액을 두 번 넣거나 더하지 않는다. 발급번호·금액·품목이 같으면 같은 문서다.
 12. document_number: 거래명세서·세금계산서의 '발급 No.', '문서번호', '전표번호'처럼 그 문서를 구별하는 번호를
     보이는 그대로 쓴다. 이 번호는 order_number 나 approval_number 에 넣지 않는다. 없으면 빈 문자열.
+    전자계산서·전자세금계산서의 국세청 '승인번호'(예: 20261026-41000151-00005147)도 카드 승인번호가 아니니 document_number 에 쓴다.
 13. 결제 영수증 없이 거래명세서·세금계산서·주문내역만 받았을 때 date 는 실제 거래일이다. 찾는 순서:
     품목의 '일자' 칸 → 주문일·결제일·거래일 → 발급번호 앞의 날짜(예: 20261209-0000493 이면 2026-12-09)
     → 그래도 없으면 발행일·작성일. '발행일'·'출력일'은 문서를 뽑은 날일 수 있어 앞의 날짜가 있으면 쓰지 않는다.
@@ -135,6 +137,8 @@ STATEMENT_RULES = """
     supply_value·vat·tax_exempt_amount 도 할인을 뺀 뒤 금액 기준으로 쓴다.
 15. items 의 name 은 앞의 [SALE]·[특가] 같은 꺾쇠 표시와 뒤의 '(=20kg)'·'(+3,000원)' 같은 괄호 설명을 빼고 품목 이름만 쓴다.
     price 는 할인 전 그 품목의 금액 그대로 둔다(할인은 discount_amount 에만).
+16. 계산서(면세 계산서)의 '공급가액'은 면세 금액이다. tax_exempt_amount 에 쓰고 supply_value·vat 는 0 으로 둔다.
+    payment_method 는 현금·수표·어음·외상미수금 칸 중 금액이 적힌 칸을 보고 쓴다(현금 칸이면 계좌이체).
 """
 
 RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES + STATEMENT_RULES
@@ -245,6 +249,9 @@ def reconcile_amounts(analysis_result: Dict) -> Dict:
     )
 
     if total != 0:
+        if vat == 0 and exempt == 0 and supply == total and all_tax_free:
+            # A tax-exempt invoice prints its exempt amount as '공급가액'.
+            supply, exempt = Decimal(0), total
         if vat == 0 and supply == 0 and (all_tax_free or exempt == total):
             # Fully tax-exempt purchase (e.g. milk, green beans).
             exempt = total
@@ -280,13 +287,21 @@ def normalize_account_code(analysis_result: Dict) -> Dict:
 
 _DISCOUNT_WORDS = re.compile(r"적립|할인|쿠폰|포인트|에누리|마일리지")
 _NAME_TAGS = re.compile(r"^(?:\s*[\[【][^\]】]{1,12}[\]】]\s*)+")
-_NAME_NOTE = re.compile(r"\s*[(（][^)）]*(?:kg|g|원|\+|=)[^)）]*[)）]\s*$", re.IGNORECASE)
+# A trailing note in brackets, one nested level allowed: '(=20kg (+191,300원))'.
+_NAME_NOTE = re.compile(r"\s*[(（]((?:[^()（）]|[(（][^()（）]*[)）])*)[)）]\s*$")
+_NOTE_WORDS = re.compile(r"kg|g|원|\+|=", re.IGNORECASE)
+# 국세청 전자(세금)계산서 승인번호: 작성일 8자리-8자리-8자리.
+_NTS_NUMBER = re.compile(r"^\s*20\d{6}-?\d{8}-?\d{8}\s*$")
 
 
 def clean_item_name(name) -> str:
     """'[SALE] 케냐 키암부 AA 워시드 (=20kg)' -> '케냐 키암부 AA 워시드'."""
     text = str(name or "").strip()
-    cleaned = _NAME_NOTE.sub("", _NAME_TAGS.sub("", text)).strip()
+    cleaned = _NAME_TAGS.sub("", text)
+    note = _NAME_NOTE.search(cleaned)
+    if note and _NOTE_WORDS.search(note.group(1)):
+        cleaned = cleaned[:note.start()]
+    cleaned = cleaned.strip()
     return cleaned or text
 
 
@@ -345,6 +360,13 @@ def normalize_statement_fields(analysis_result: Dict) -> Dict:
     doc_type = str(info.get("document_type") or "").strip()
     info["document_type"] = doc_type if doc_type in DOCUMENT_TYPES else ""
     info["document_number"] = str(info.get("document_number") or "").strip()[:40]
+    # 전자계산서 승인번호를 카드 승인번호 칸에 읽어 온 경우 문서 번호로 옮긴다.
+    approval = str(info.get("approval_number") or "")
+    if _NTS_NUMBER.match(approval):
+        info["document_number"] = info["document_number"] or approval.strip()
+        info["approval_number"] = ""
+        if not info["document_type"]:
+            info["document_type"] = "세금계산서" if _won(info.get("vat")) else "계산서"
     discount = abs(_won(info.get("discount_amount")))
 
     raw_items = analysis_result.get("items")
@@ -382,6 +404,9 @@ def normalize_statement_fields(analysis_result: Dict) -> Dict:
         total = item_sum - discount  # 합계가 할인을 더해 놓은 경우 (550,040 -> 521,960)
     _apply_discount_to_parts(info, total, discount)
 
+    if info["document_type"] == "계산서":
+        # 면세 계산서의 '공급가액'은 면세 금액이다.
+        info.update(supply_value=0, vat=0, tax_exempt_amount=int(total))
     info["total_amount"] = int(total)
     info["discount_amount"] = int(discount)
     if not str(info.get("date") or "").strip():

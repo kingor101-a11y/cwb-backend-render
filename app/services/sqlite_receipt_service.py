@@ -153,13 +153,25 @@ def _recorded_identifiers(analysis_json: Any) -> tuple:
 
 
 # 결제 증빙이 아닌 문서: 같은 거래의 카드 영수증과 따로 올라오면 지출이 두 번 잡힐 수 있다.
-STATEMENT_DOC_TYPES = ("거래명세서", "세금계산서", "주문내역")
+STATEMENT_DOC_TYPES = ("거래명세서", "세금계산서", "계산서", "주문내역")
 # 명세서 날짜와 결제일은 며칠 다를 수 있다(발급일·이체일).
 STATEMENT_PAYMENT_DAYS = 5
 
 
 def _is_statement(info: Any) -> bool:
     return isinstance(info, dict) and str(info.get("document_type") or "").strip() in STATEMENT_DOC_TYPES
+
+
+def _document_kind(info: Any) -> str:
+    """Which paper of a deal this is: payment proof, statement, (tax) invoice or order page.
+
+    One purchase can arrive as several of them (e.g. 거래명세서 + 전자계산서 + 이체 확인),
+    so two documents of different kinds may be the same expense.
+    """
+    if not _is_statement(info):
+        return "영수증"
+    kind = str(info.get("document_type")).strip()
+    return "계산서" if kind == "세금계산서" else kind
 
 
 def _document_number(info: Any) -> str:
@@ -248,6 +260,7 @@ def find_duplicate_receipt(
     incoming_store = normalize_duplicate_store_name(info.get("store_name"))
     incoming_ids = _receipt_identifiers(info)
     incoming_statement = _is_statement(info)
+    incoming_kind = _document_kind(info)
     incoming_document = _document_number(info)
     day = date.fromisoformat(receipt_date)
     first_day = (day - timedelta(days=STATEMENT_PAYMENT_DAYS)).isoformat()
@@ -275,8 +288,8 @@ def find_duplicate_receipt(
         if _duplicate_amount(row["total_amount"]) != amount:
             continue
         existing_info = _recorded_info(row["analysis_json"])
-        if incoming_statement != _is_statement(existing_info):
-            # 거래명세서(또는 주문내역)와 카드 영수증: 같은 거래의 다른 서류일 수 있다.
+        if incoming_kind != _document_kind(existing_info):
+            # 거래명세서·계산서·주문내역·카드 영수증 중 서로 다른 두 서류: 같은 거래일 수 있다.
             # 번호는 서로 달라도 되고 날짜는 며칠 차이 나도 되니, 금액·판매처가 같으면 확인을 받는다.
             if _same_vendor(info.get("biz_number"), info.get("store_name"),
                             row["biz_number"], row["store_name"]):
