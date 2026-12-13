@@ -12,7 +12,9 @@ from decimal import ROUND_HALF_UP, Decimal
 import io
 import json
 import logging
+import re
 import time
+from datetime import date as _date
 from time import perf_counter
 from typing import Dict, List, Optional
 from fastapi import HTTPException
@@ -61,6 +63,11 @@ def get_gemini_model() -> genai.Client:
 RECEIPT_ANALYSIS_PROMPT = '너는 한국의 세무 전문가다. 영수증 이미지를 분석하여 다음 정보를 추출하고 분류해야 한다.\n\n**중요 규칙:**\n1. \'우유\', \'생두\', \'과일\', \'채소\', \'도서\' 등은 반드시 [면세]로 분류한다.\n2. 카페 관련 계정과목 매핑:\n   - 원두/우유 → 재료비\n   - 컵/빨대 → 소모품비\n   - 식대 → 식비\n3. 결과는 반드시 JSON 포맷으로 리턴한다.\n4. 카드사는 영수증에 카드사명이 명확히 표시된 경우에만 추출한다.\n   카드번호나 결제수단만 보고 카드사를 추측하지 않으며, 확인할 수 없으면 빈 문자열로 둔다.\n\n**JSON 구조:**\n{\n  "receipt_info": {\n    "store_name": "상호명",\n    "biz_number": "사업자번호 (없으면 빈 문자열)",\n    "date": "YYYY-MM-DD 형식",\n    "total_amount": 총결제액 (숫자),\n    "supply_value": 공급가액 (숫자),\n    "vat": 부가세 (숫자),\n    "tax_exempt_amount": 면세액 (숫자, 면세 품목이 없으면 0),\n    "payment_method": "결제수단 (현금/카드/계좌이체 등)",\n    "card_company": "영수증에 명확히 표시된 카드사명 (확인할 수 없으면 빈 문자열)",\n    "card_number": "영수증에 표시된 마스킹 카드번호 (확인할 수 없으면 빈 문자열)"\n  },\n  "classification": {\n    "account_code": "계정과목 (재료비/소모품비/식비/차량유지비/통신비/수선비/기타 중 하나)",\n    "is_tax_free": true/false,\n    "reason": "분류 이유"\n  },\n  "items": [\n    {"name": "품목명", "price": 가격 (숫자), "is_tax_free": true/false}\n  ]\n}\n\n\n[중복 영수증 식별용 추가 추출 규칙]\nreceipt_info 안에 아래 세 필드를 추가한다. 기존 필드와 품목 정보는 그대로 유지한다.\n- approval_number: 결제 영수증에 명확히 인쇄된 카드 승인번호만 문자열로 추출한다.\n  앞자리 0을 보존한다. 주문번호, 영수증 번호, 바코드를 승인번호로 사용하지 않는다.\n  현금 거래이거나 승인번호가 없거나 흐리면 빈 문자열 ""로 둔다.\n- payment_time: 영수증에 명확히 표시된 해당 결제 시각을 "HH:MM" 또는 "HH:MM:SS"로 추출한다.\n  시각이 없으면 빈 문자열 ""로 둔다. 없는 초를 00으로 보충하거나 업로드 시각으로 추측하지 않는다.\n- transaction_type: 영수증에 구매/정상 매출 승인이 명확하면 "purchase",\n  취소는 "cancel", 환불은 "refund", 불명확하면 "unknown"으로 둔다.\n사업자번호, 결제일(date), 승인번호, 결제시각은 반드시 결제 영수증에서 읽는다.\n구매목록, 촬영 날짜, 파일명, 현재 날짜로 추측하여 채우지 않는다.\n총액이 같다는 이유로 다른 거래를 같은 거래로 해석하지 않는다.\nJSON 필드 예시(값을 그대로 복사하지 말고 실제 영수증에서 확인):\n"approval_number": "", "payment_time": "", "transaction_type": "unknown"\n'
 
 
+# 문서 종류. 결제 증빙이 아닌 문서(STATEMENT_DOC_TYPES)는 같은 거래의 결제 영수증과
+# 따로 올라오면 지출이 두 번 잡힐 수 있어 중복 확인에서 따로 다룬다.
+DOCUMENT_TYPES = ("영수증", "거래명세서", "세금계산서", "주문내역", "기타")
+STATEMENT_DOC_TYPES = ("거래명세서", "세금계산서", "주문내역")
+
 # Account codes offered by the app's edit screens; the AI must pick one of these.
 ACCOUNT_CODES = ("재료비", "소모품비", "식비", "차량유지비", "통신비", "수선비", "기타")
 ACCOUNT_CODE_ALIASES = {
@@ -107,12 +114,35 @@ ACCURACY_RULES = """
    - payment_time: 결제 시각을 초까지 보이면 HH:MM:SS, 분까지만 보이면 HH:MM 으로 쓴다.
 """
 
-RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES
+# 거래명세서·주문내역 규칙 (CWB 장부와 같은 기준, 2026-12)
+STATEMENT_RULES = """
+
+[거래명세서·주문내역 규칙 - 반드시 지킨다]
+10. document_type: 이 문서가 무엇인지 하나만 쓴다.
+    영수증(카드·현금 영수증, 매출전표, 이체 확인), 거래명세서, 세금계산서, 주문내역(쇼핑몰 주문 화면), 기타.
+    결제 영수증과 구매목록을 함께 받았으면 영수증 으로 쓴다.
+11. 같은 문서가 '공급자 보관용'과 '공급받는자 보관용'처럼 두 장 이상 찍혀 있으면 한 장만 읽는다.
+    품목과 금액을 두 번 넣거나 더하지 않는다. 발급번호·금액·품목이 같으면 같은 문서다.
+12. document_number: 거래명세서·세금계산서의 '발급 No.', '문서번호', '전표번호'처럼 그 문서를 구별하는 번호를
+    보이는 그대로 쓴다. 이 번호는 order_number 나 approval_number 에 넣지 않는다. 없으면 빈 문자열.
+13. 결제 영수증 없이 거래명세서·세금계산서·주문내역만 받았을 때 date 는 실제 거래일이다. 찾는 순서:
+    품목의 '일자' 칸 → 주문일·결제일·거래일 → 발급번호 앞의 날짜(예: 20261209-0000493 이면 2026-12-09)
+    → 그래도 없으면 발행일·작성일. '발행일'·'출력일'은 문서를 뽑은 날일 수 있어 앞의 날짜가 있으면 쓰지 않는다.
+    결제 영수증을 함께 받았으면 지금처럼 결제 영수증의 날짜를 쓴다.
+14. 적립금·할인·쿠폰·포인트·마일리지로 깎은 금액은 discount_amount 에 양수로 쓴다(없으면 0).
+    total_amount 는 할인을 뺀 뒤 실제로 낼(낸) 금액이다. '금액: ₩521,960'처럼 청구·결제 금액이 따로 적혀 있으면 그 값을 쓴다.
+    표 아래 '합계'가 할인·적립금을 빼지 않고 오히려 더해 놓은 숫자일 수 있으니, 그런 합계는 total_amount 로 쓰지 않는다.
+    supply_value·vat·tax_exempt_amount 도 할인을 뺀 뒤 금액 기준으로 쓴다.
+15. items 의 name 은 앞의 [SALE]·[특가] 같은 꺾쇠 표시와 뒤의 '(=20kg)'·'(+3,000원)' 같은 괄호 설명을 빼고 품목 이름만 쓴다.
+    price 는 할인 전 그 품목의 금액 그대로 둔다(할인은 discount_amount 에만).
+"""
+
+RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES + STATEMENT_RULES
 
 MULTI_RECEIPT_ANALYSIS_PROMPT = '너는 한국의 세무 전문가다.\n첫 번째 이미지는 영수증(결제 정보)이고, 두 번째 이미지는 구매 목록(주문 상세)이다.\n두 이미지를 합쳐서 하나의 완전한 지출 내역으로 정리해줘.\n\n영수증에서는 결제금액, 결제수단, 날짜와 명확히 표시된 카드사를 가져오고\n구매 목록에서는 품목명, 수량, 옵션, 가격을 가져와서\n하나의 JSON으로 합쳐서 반환해줘.\n\n카드사는 영수증에 카드사명이 명확히 표시된 경우에만 추출하고,\n확인할 수 없으면 추측하지 말고 빈 문자열로 반환해줘.\n\n결과는 반드시 JSON 포맷으로만 리턴한다.\n\n[중복 영수증 식별용 추가 추출 규칙]\nreceipt_info 안에 아래 세 필드를 추가한다. 기존 필드와 품목 정보는 그대로 유지한다.\n- approval_number: 결제 영수증에 명확히 인쇄된 카드 승인번호만 문자열로 추출한다.\n  앞자리 0을 보존한다. 주문번호, 영수증 번호, 바코드를 승인번호로 사용하지 않는다.\n  현금 거래이거나 승인번호가 없거나 흐리면 빈 문자열 ""로 둔다.\n- payment_time: 영수증에 명확히 표시된 해당 결제 시각을 "HH:MM" 또는 "HH:MM:SS"로 추출한다.\n  시각이 없으면 빈 문자열 ""로 둔다. 없는 초를 00으로 보충하거나 업로드 시각으로 추측하지 않는다.\n- transaction_type: 영수증에 구매/정상 매출 승인이 명확하면 "purchase",\n  취소는 "cancel", 환불은 "refund", 불명확하면 "unknown"으로 둔다.\n사업자번호, 결제일(date), 승인번호, 결제시각은 반드시 결제 영수증에서 읽는다.\n구매목록, 촬영 날짜, 파일명, 현재 날짜로 추측하여 채우지 않는다.\n총액이 같다는 이유로 다른 거래를 같은 거래로 해석하지 않는다.\nJSON 필드 예시(값을 그대로 복사하지 말고 실제 영수증에서 확인):\n"approval_number": "", "payment_time": "", "transaction_type": "unknown"\n'
 
 
-MULTI_RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES
+MULTI_RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES + STATEMENT_RULES
 
 
 def _string(description: str, **extra) -> Dict:
@@ -146,11 +176,15 @@ RECEIPT_RESPONSE_SCHEMA = {
                 "transaction_type": _string(
                     "거래 유형", enum=["purchase", "cancel", "refund", "unknown"]
                 ),
+                "document_type": _string("문서 종류", enum=list(DOCUMENT_TYPES)),
+                "document_number": _string("거래명세서·세금계산서 발급번호/문서번호, 없으면 빈 문자열"),
+                "discount_amount": _number("적립금·할인·쿠폰·포인트로 깎은 금액(양수), 없으면 0"),
             },
             "required": [
                 "store_name", "biz_number", "date", "total_amount", "supply_value", "vat",
                 "tax_exempt_amount", "payment_method", "card_company", "card_number",
                 "approval_number", "order_number", "payment_time", "transaction_type",
+                "document_type", "document_number", "discount_amount",
             ],
         },
         "classification": {
@@ -244,6 +278,119 @@ def normalize_account_code(analysis_result: Dict) -> Dict:
     return analysis_result
 
 
+_DISCOUNT_WORDS = re.compile(r"적립|할인|쿠폰|포인트|에누리|마일리지")
+_NAME_TAGS = re.compile(r"^(?:\s*[\[【][^\]】]{1,12}[\]】]\s*)+")
+_NAME_NOTE = re.compile(r"\s*[(（][^)）]*(?:kg|g|원|\+|=)[^)）]*[)）]\s*$", re.IGNORECASE)
+
+
+def clean_item_name(name) -> str:
+    """'[SALE] 케냐 키암부 AA 워시드 (=20kg)' -> '케냐 키암부 AA 워시드'."""
+    text = str(name or "").strip()
+    cleaned = _NAME_NOTE.sub("", _NAME_TAGS.sub("", text)).strip()
+    return cleaned or text
+
+
+def _is_discount_item(item: Dict) -> bool:
+    name = clean_item_name(item.get("name"))
+    if _won(item.get("price")) < 0:
+        return True
+    return bool(_DISCOUNT_WORDS.search(name)) and len(name) <= 12
+
+
+def _date_from_document_number(number: str) -> str:
+    """'20261209-0000493' -> '2026-12-09' (only a real calendar date)."""
+    match = re.match(r"\s*(20\d{2})(\d{2})(\d{2})(?!\d)", str(number or ""))
+    if not match:
+        return ""
+    try:
+        return _date(int(match.group(1)), int(match.group(2)), int(match.group(3))).isoformat()
+    except ValueError:
+        return ""
+
+
+def _apply_discount_to_parts(info: Dict, total: Decimal, discount: Decimal) -> None:
+    """Printed supply/VAT/exempt are often pre-discount: bring them down to the paid total."""
+    supply, vat, exempt = (_won(info.get(k)) for k in ("supply_value", "vat", "tax_exempt_amount"))
+    parts = supply + vat + exempt
+    if discount <= 0 or total <= 0 or parts <= 0 or abs(parts - (total + discount)) > 1:
+        return
+    if vat == 0:
+        if supply == 0:
+            exempt = total
+        elif exempt == 0:
+            supply = total
+        else:
+            exempt = (exempt * total / parts).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+            supply = total - exempt
+    else:
+        exempt = (exempt * total / parts).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        taxable = total - exempt
+        vat = (taxable / 11).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        supply = taxable - vat
+    info.update(supply_value=int(supply), vat=int(vat), tax_exempt_amount=int(exempt))
+
+
+def normalize_statement_fields(analysis_result: Dict) -> Dict:
+    """거래명세서·주문내역 정리 (CWB 장부와 같은 기준).
+
+    - 공급자·공급받는자 보관용 두 장이 한 번에 읽혀 같은 줄이 두 번 들어오면 한 번만 둔다.
+    - 적립금·할인 줄은 품목에서 빼고 discount_amount 로 옮긴다.
+    - '합계'가 할인을 더해 놓은 숫자면 실제 낸 돈(품목 합계 - 할인)으로 바로잡는다.
+    - 품목 이름의 [SALE] 표시와 (=20kg) 같은 괄호 설명을 뺀다.
+    - 날짜를 못 읽었으면 발급번호 앞의 날짜(20261209-...)를 쓴다.
+    """
+    info = analysis_result.get("receipt_info")
+    if not isinstance(info, dict):
+        return analysis_result
+    doc_type = str(info.get("document_type") or "").strip()
+    info["document_type"] = doc_type if doc_type in DOCUMENT_TYPES else ""
+    info["document_number"] = str(info.get("document_number") or "").strip()[:40]
+    discount = abs(_won(info.get("discount_amount")))
+
+    raw_items = analysis_result.get("items")
+    items = [dict(i) for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
+    total = _won(info.get("total_amount"))
+
+    # Two copies of one statement read as one: the same rows (at least two,
+    # e.g. 품목 + 적립금) repeated back to back. A single repeated row may be a
+    # real second bag, so it is left alone.
+    half = len(items) // 2
+    if half >= 2 and len(items) % 2 == 0:
+        key = lambda i: (clean_item_name(i.get("name")), _won(i.get("price")))
+        if [key(i) for i in items[:half]] == [key(i) for i in items[half:]]:
+            single = items[:half]
+            goods = sum((_won(i.get("price")) for i in single if not _is_discount_item(i)), Decimal(0))
+            off = discount or sum((abs(_won(i.get("price"))) for i in single if _is_discount_item(i)), Decimal(0))
+            if total > 0 and abs(total - 2 * (goods - off)) <= 1:
+                total = total / 2
+                for k in ("supply_value", "vat", "tax_exempt_amount"):
+                    info[k] = int((_won(info.get(k)) / 2).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+            items = single
+
+    kept, found = [], Decimal(0)
+    for item in items:
+        if _is_discount_item(item):
+            found += abs(_won(item.get("price")))
+            continue
+        item["name"] = clean_item_name(item.get("name"))
+        kept.append(item)
+    if discount == 0:
+        discount = found
+
+    item_sum = sum((_won(i.get("price")) for i in kept), Decimal(0))
+    if discount > 0 and item_sum > 0 and abs(total - (item_sum + discount)) <= 1:
+        total = item_sum - discount  # 합계가 할인을 더해 놓은 경우 (550,040 -> 521,960)
+    _apply_discount_to_parts(info, total, discount)
+
+    info["total_amount"] = int(total)
+    info["discount_amount"] = int(discount)
+    if not str(info.get("date") or "").strip():
+        info["date"] = _date_from_document_number(info["document_number"]) or info.get("date", "")
+    if isinstance(raw_items, list):
+        analysis_result["items"] = kept
+    return analysis_result
+
+
 def _image_part(image_path: str) -> types.Part:
     """Image bytes for Gemini, with EXIF rotation applied so text is upright."""
     with Image.open(image_path) as image:
@@ -309,7 +456,8 @@ def _generate(client: genai.Client, *, precise: bool = False, **request):
 def _finalize(analysis_result: Dict) -> Dict:
     if "receipt_info" not in analysis_result:
         raise ValueError("AI 응답에 receipt_info가 포함되지 않았습니다.")
-    return reconcile_amounts(normalize_account_code(normalize_card_fields(analysis_result)))
+    return reconcile_amounts(normalize_account_code(normalize_statement_fields(
+        normalize_card_fields(analysis_result))))
 
 
 def normalize_card_fields(analysis_result: Dict) -> Dict:

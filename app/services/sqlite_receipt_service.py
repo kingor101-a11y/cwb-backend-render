@@ -5,7 +5,7 @@ from copy import copy
 import json
 import re
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from collections import defaultdict
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -140,12 +140,39 @@ def _receipt_identifiers(info: Any) -> tuple:
     )
 
 
-def _recorded_identifiers(analysis_json: Any) -> tuple:
+def _recorded_info(analysis_json: Any) -> Dict[str, Any]:
     try:
         info = json.loads(analysis_json or "{}").get("receipt_info") or {}
     except (TypeError, ValueError, AttributeError):
         info = {}
-    return _receipt_identifiers(info)
+    return info if isinstance(info, dict) else {}
+
+
+def _recorded_identifiers(analysis_json: Any) -> tuple:
+    return _receipt_identifiers(_recorded_info(analysis_json))
+
+
+# 결제 증빙이 아닌 문서: 같은 거래의 카드 영수증과 따로 올라오면 지출이 두 번 잡힐 수 있다.
+STATEMENT_DOC_TYPES = ("거래명세서", "세금계산서", "주문내역")
+# 명세서 날짜와 결제일은 며칠 다를 수 있다(발급일·이체일).
+STATEMENT_PAYMENT_DAYS = 5
+
+
+def _is_statement(info: Any) -> bool:
+    return isinstance(info, dict) and str(info.get("document_type") or "").strip() in STATEMENT_DOC_TYPES
+
+
+def _document_number(info: Any) -> str:
+    return _normalize_approval(info.get("document_number")) if isinstance(info, dict) else ""
+
+
+def _same_vendor(biz_a: Any, store_a: Any, biz_b: Any, store_b: Any) -> bool:
+    """Business number when both have one, else the store name."""
+    a, b = normalize_duplicate_biz_number(biz_a), normalize_duplicate_biz_number(biz_b)
+    if a and b:
+        return a == b
+    name = normalize_duplicate_store_name(store_a)
+    return bool(name) and name == normalize_duplicate_store_name(store_b)
 
 
 def find_identifier_match(
@@ -163,8 +190,10 @@ def find_identifier_match(
     re-analyzed so it can be overwritten.
     """
     require_uid(user_id)
-    approval, order, _ = _receipt_identifiers(analysis_result.get("receipt_info", {}))
-    if not (approval or order) or "cwb_dedup_records" not in table_names(connection):
+    info = analysis_result.get("receipt_info", {})
+    approval, order, _ = _receipt_identifiers(info)
+    document = _document_number(info)
+    if not (approval or order or document) or "cwb_dedup_records" not in table_names(connection):
         return None
     connection.row_factory = sqlite3.Row
     rows = connection.execute(
@@ -181,8 +210,14 @@ def find_identifier_match(
     for row in rows:
         if exclude_receipt_id is not None and int(row["id"]) == int(exclude_receipt_id):
             continue
-        existing_approval, existing_order, _ = _recorded_identifiers(row["analysis_json"])
+        existing_info = _recorded_info(row["analysis_json"])
+        existing_approval, existing_order, _ = _receipt_identifiers(existing_info)
         if (approval and approval == existing_approval) or (order and order == existing_order):
+            return _duplicate_summary(row)
+        # 같은 거래명세서(발급번호)를 다시 찍어 올린 경우. 번호는 업체마다 따로 매기니 판매처도 같아야 한다.
+        if document and document == _document_number(existing_info) and _same_vendor(
+            info.get("biz_number"), info.get("store_name"), row["biz_number"], row["store_name"]
+        ):
             return _duplicate_summary(row)
     return None
 
@@ -212,6 +247,11 @@ def find_duplicate_receipt(
     incoming_biz = normalize_duplicate_biz_number(info.get("biz_number"))
     incoming_store = normalize_duplicate_store_name(info.get("store_name"))
     incoming_ids = _receipt_identifiers(info)
+    incoming_statement = _is_statement(info)
+    incoming_document = _document_number(info)
+    day = date.fromisoformat(receipt_date)
+    first_day = (day - timedelta(days=STATEMENT_PAYMENT_DAYS)).isoformat()
+    last_day = (day + timedelta(days=STATEMENT_PAYMENT_DAYS)).isoformat()
     connection.row_factory = sqlite3.Row
     # Approval/order numbers and time live in the analysis kept for each receipt.
     has_records = "cwb_dedup_records" in table_names(connection)
@@ -225,16 +265,29 @@ def find_duplicate_receipt(
         SELECT r.id, r.date, r.store_name, r.biz_number, r.total_amount, r.item_summary,
                {analysis_column} AS analysis_json
         FROM receipts r {records_join}
-        WHERE r.owner_uid = ? AND substr(r.date, 1, 10) = ?
+        WHERE r.owner_uid = ? AND substr(r.date, 1, 10) BETWEEN ? AND ?
         ORDER BY r.id ASC
         """,
-        (user_id, receipt_date),
+        (user_id, first_day, last_day),
     ).fetchall()
 
     for row in rows:
         if _duplicate_amount(row["total_amount"]) != amount:
             continue
-        existing_ids = _recorded_identifiers(row["analysis_json"])
+        existing_info = _recorded_info(row["analysis_json"])
+        if incoming_statement != _is_statement(existing_info):
+            # 거래명세서(또는 주문내역)와 카드 영수증: 같은 거래의 다른 서류일 수 있다.
+            # 번호는 서로 달라도 되고 날짜는 며칠 차이 나도 되니, 금액·판매처가 같으면 확인을 받는다.
+            if _same_vendor(info.get("biz_number"), info.get("store_name"),
+                            row["biz_number"], row["store_name"]):
+                return _duplicate_summary(row)
+            continue
+        if str(row["date"] or "")[:10] != receipt_date:
+            continue
+        if incoming_statement and incoming_document and _document_number(existing_info) \
+                and incoming_document != _document_number(existing_info):
+            continue  # 발급번호가 다른 명세서 두 장은 다른 거래
+        existing_ids = _receipt_identifiers(existing_info)
         if _has_identifiers(incoming_ids) and _has_identifiers(existing_ids):
             continue
         existing_biz = normalize_duplicate_biz_number(row["biz_number"])
@@ -255,6 +308,22 @@ RECEIPT_ANALYSIS_COLUMNS = (
 )
 
 
+def item_summary_from_analysis(analysis_result) -> str:
+    """품목 요약: 앞 5개 품목 이름, 적립금·할인을 썼으면 그 금액을 덧붙인다."""
+    items = analysis_result.get("items", []) or []
+    summary = ", ".join(
+        str(item.get("name", ""))
+        for item in items[:5]
+        if isinstance(item, dict) and item.get("name")
+    )
+    info = analysis_result.get("receipt_info", {}) or {}
+    discount = _duplicate_amount(info.get("discount_amount")) if isinstance(info, dict) else None
+    if discount is not None and discount > 0:
+        note = f"적립금·할인 {int(discount):,}원 차감"
+        summary = f"{summary} ({note})" if summary else note
+    return summary
+
+
 def receipt_values_from_analysis(analysis_result) -> tuple:
     """Receipt column values (RECEIPT_ANALYSIS_COLUMNS order) from an AI analysis."""
     info = analysis_result.get("receipt_info", {})
@@ -264,11 +333,7 @@ def receipt_values_from_analysis(analysis_result) -> tuple:
     if normalized_date is None:
         raise ReceiptDateRequired()
 
-    item_summary = ", ".join(
-        str(item.get("name", ""))
-        for item in items[:5]
-        if isinstance(item, dict) and item.get("name")
-    )
+    item_summary = item_summary_from_analysis(analysis_result)
     card_company = next((
         str(info.get(field_name)).strip()
         for field_name in ("card_company", "card_issuer", "issuer", "card_name")

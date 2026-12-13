@@ -39,6 +39,9 @@ class ReceiptInfo(BaseModel):
     order_number: str = Field(default="", description="영수증에 인쇄된 주문번호")
     payment_time: str = Field(default="", description="표시된 결제 시각 HH:MM 또는 HH:MM:SS")
     transaction_type: str = Field(default="unknown", description="purchase/cancel/refund/unknown")
+    document_type: str = Field(default="", description="영수증/거래명세서/세금계산서/주문내역/기타")
+    document_number: str = Field(default="", description="거래명세서·세금계산서 발급번호")
+    discount_amount: float = Field(default=0, description="적립금·할인·쿠폰으로 깎은 금액")
 
 
 class Classification(BaseModel):

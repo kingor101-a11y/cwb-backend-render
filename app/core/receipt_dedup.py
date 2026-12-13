@@ -163,7 +163,8 @@ def _existing(con, owner, receipt_id):
         if row[key] is not None:
             info[key] = row[key]
     result["classification"]["account_code"] = row["account_code"] or ""
-    old_summary = ", ".join(str(item["name"]) for item in result.get("items", [])[:5] if item.get("name"))
+    from app.services.sqlite_receipt_service import item_summary_from_analysis
+    old_summary = item_summary_from_analysis(result)
     if row["item_summary"] is not None and row["item_summary"] != old_summary:
         result["items"] = [{"name": row["item_summary"], "price": 0, "is_tax_free": False}]
     return _duplicate_warning(_duplicate_receipt(row), result, "same_photo")
