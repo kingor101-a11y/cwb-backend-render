@@ -292,8 +292,9 @@ class _SavedReceipts:
 
     def find(self, item: Dict[str, Any]) -> tuple:
         """(saved receipt, kind): 'saved' and 'identifier' can never be saved again,
-        'similar' (same total and vendor within a few days, e.g. a statement and
-        its invoice) only when the user insists."""
+        'similar' (same day, total and vendor) only when the user insists. Equal
+        payments on different days are separate purchases, unless one of the two is
+        an invoice, which may be dated a few days off its payment."""
         if item["row_key"] in self.by_source:
             return _duplicate_summary(self.by_source[item["row_key"]]), "saved"
         ids, document = _receipt_identifiers(item), _document_number(item)
@@ -310,7 +311,8 @@ class _SavedReceipts:
                     and not (_has_identifiers(ids) and _has_identifiers(saved_ids))
                     and not (document and _document_number(info))):
                 days = abs((date.fromisoformat(day) - date.fromisoformat(item["date"])).days)
-                if days < gap:
+                invoice = document or info.get("document_type") in ("계산서", "세금계산서")
+                if days < gap and (days == 0 or invoice):
                     similar, gap = _duplicate_summary(row), days
         return (similar, "similar") if similar else (None, None)
 
