@@ -141,12 +141,27 @@ STATEMENT_RULES = """
     payment_method 는 현금·수표·어음·외상미수금 칸 중 금액이 적힌 칸을 보고 쓴다(현금 칸이면 계좌이체).
 """
 
-RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES + STATEMENT_RULES
+# 과세·면세 구분 규칙: 인쇄된 금액이 품목 이름보다 우선이다 (2026-12)
+TAX_RULES = """
+
+[과세·면세 구분 규칙 - 앞의 '과일은 면세' 규칙보다 우선한다]
+17. tax_printed: 문서에 인쇄된 부가세 표시를 그대로 옮긴다. 계산하거나 추측하지 않는다.
+    부가세(세액) 칸에 0보다 큰 금액이 인쇄되어 있으면 "과세",
+    부가세가 0으로 인쇄되어 있거나 전액이 면세 금액으로 인쇄되어 있거나 세액 칸이 없는 계산서이면 "면세",
+    부가세·면세 표시가 아무것도 없으면 "없음".
+18. "과세"이면 인쇄된 공급가액·부가세를 그대로 쓴다. 품목이 과일이나 우유처럼 보여도 전액 면세로 바꾸지 않는다.
+    과세와 면세가 함께 인쇄된 영수증은 각각의 금액을 그대로 쓴다.
+19. 면세는 가공하지 않은 농산물(생과일·냉동과일·채소·생두)과 흰 우유 등이다.
+    과일청(딸기청·자몽청·유자청·레몬청), 시럽, 퓨레, 잼, 농축액, 주스, 소스, 파우더, 볶은 원두는
+    과일이나 커피 이름이 들어 있어도 가공식품이므로 과세이다. is_tax_free 를 false 로 쓴다.
+"""
+
+RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES + STATEMENT_RULES + TAX_RULES
 
 MULTI_RECEIPT_ANALYSIS_PROMPT = '너는 한국의 세무 전문가다.\n첫 번째 이미지는 영수증(결제 정보)이고, 두 번째 이미지는 구매 목록(주문 상세)이다.\n두 이미지를 합쳐서 하나의 완전한 지출 내역으로 정리해줘.\n\n영수증에서는 결제금액, 결제수단, 날짜와 명확히 표시된 카드사를 가져오고\n구매 목록에서는 품목명, 수량, 옵션, 가격을 가져와서\n하나의 JSON으로 합쳐서 반환해줘.\n\n카드사는 영수증에 카드사명이 명확히 표시된 경우에만 추출하고,\n확인할 수 없으면 추측하지 말고 빈 문자열로 반환해줘.\n\n결과는 반드시 JSON 포맷으로만 리턴한다.\n\n[중복 영수증 식별용 추가 추출 규칙]\nreceipt_info 안에 아래 세 필드를 추가한다. 기존 필드와 품목 정보는 그대로 유지한다.\n- approval_number: 결제 영수증에 명확히 인쇄된 카드 승인번호만 문자열로 추출한다.\n  앞자리 0을 보존한다. 주문번호, 영수증 번호, 바코드를 승인번호로 사용하지 않는다.\n  현금 거래이거나 승인번호가 없거나 흐리면 빈 문자열 ""로 둔다.\n- payment_time: 영수증에 명확히 표시된 해당 결제 시각을 "HH:MM" 또는 "HH:MM:SS"로 추출한다.\n  시각이 없으면 빈 문자열 ""로 둔다. 없는 초를 00으로 보충하거나 업로드 시각으로 추측하지 않는다.\n- transaction_type: 영수증에 구매/정상 매출 승인이 명확하면 "purchase",\n  취소는 "cancel", 환불은 "refund", 불명확하면 "unknown"으로 둔다.\n사업자번호, 결제일(date), 승인번호, 결제시각은 반드시 결제 영수증에서 읽는다.\n구매목록, 촬영 날짜, 파일명, 현재 날짜로 추측하여 채우지 않는다.\n총액이 같다는 이유로 다른 거래를 같은 거래로 해석하지 않는다.\nJSON 필드 예시(값을 그대로 복사하지 말고 실제 영수증에서 확인):\n"approval_number": "", "payment_time": "", "transaction_type": "unknown"\n'
 
 
-MULTI_RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES + STATEMENT_RULES
+MULTI_RECEIPT_ANALYSIS_PROMPT += ACCURACY_RULES + STATEMENT_RULES + TAX_RULES
 
 
 def _string(description: str, **extra) -> Dict:
@@ -183,12 +198,13 @@ RECEIPT_RESPONSE_SCHEMA = {
                 "document_type": _string("문서 종류", enum=list(DOCUMENT_TYPES)),
                 "document_number": _string("거래명세서·세금계산서 발급번호/문서번호, 없으면 빈 문자열"),
                 "discount_amount": _number("적립금·할인·쿠폰·포인트로 깎은 금액(양수), 없으면 0"),
+                "tax_printed": _string("문서에 인쇄된 부가세 표시", enum=["과세", "면세", "없음"]),
             },
             "required": [
                 "store_name", "biz_number", "date", "total_amount", "supply_value", "vat",
                 "tax_exempt_amount", "payment_method", "card_company", "card_number",
                 "approval_number", "order_number", "payment_time", "transaction_type",
-                "document_type", "document_number", "discount_amount",
+                "document_type", "document_number", "discount_amount", "tax_printed",
             ],
         },
         "classification": {
@@ -272,6 +288,57 @@ def reconcile_amounts(analysis_result: Dict) -> Dict:
         total_amount=int(total), supply_value=int(supply),
         vat=int(vat), tax_exempt_amount=int(exempt),
     )
+    return analysis_result
+
+
+# Processed food that is taxable although its name contains a fruit.
+_PROCESSED_FOOD = re.compile(
+    r"(?:딸기|자몽|레몬|라임|유자|매실|오미자|모과|생강|대추|청귤|한라봉|복숭아|자두|블루베리|망고|패션후르츠|"
+    r"사과|석류|과일|수제)\s*청(?!포도|귤|매실|사과|양|경)"
+    r"|시럽|퓨레|퓌레|잼|농축액|주스|쥬스|소스|파우더|볶은|로스팅"
+)
+
+
+def normalize_tax_kind(analysis_result: Dict) -> Dict:
+    """Let the printed tax decide, then the processed-food rule; never the fruit's name.
+
+    - 세금계산서로 읽었지만 세액이 인쇄되지 않은 국세청 문서는 면세 계산서다.
+    - 부가세가 인쇄됐는데 전액 면세로 읽었거나, 과일청 같은 가공식품을 면세로 읽었으면
+      과세로 돌려놓는다(부가세는 reconcile_amounts 가 과세 금액 ÷ 11 로 계산).
+    """
+    info = analysis_result.get("receipt_info")
+    if not isinstance(info, dict):
+        return analysis_result
+    printed = str(info.pop("tax_printed", "") or "").strip()
+    total, exempt = _won(info.get("total_amount")), _won(info.get("tax_exempt_amount"))
+    if (info.get("document_type") == "세금계산서" and printed == "면세"
+            and _NTS_NUMBER.match(str(info.get("document_number") or ""))):
+        info["document_type"] = "계산서"
+        info.update(supply_value=0, vat=0, tax_exempt_amount=int(total))
+        return analysis_result
+    if printed == "면세" or info.get("document_type") == "계산서" or total <= 0:
+        return analysis_result
+
+    classification = analysis_result.get("classification")
+    items = [i for i in analysis_result.get("items") or [] if isinstance(i, dict)]
+    free = [i for i in items if i.get("is_tax_free") is True]
+    processed = [i for i in free if _PROCESSED_FOOD.search(str(i.get("name") or ""))]
+    if printed == "과세" and _won(info.get("vat")) == 0 and exempt in (0, total):
+        taxable_items, exempt_left = free, Decimal(0)
+    elif processed and len(processed) == len(free):
+        taxable_items, exempt_left = processed, Decimal(0)
+    elif processed and exempt == sum(_won(i.get("price")) for i in free):
+        taxable_items = processed
+        exempt_left = exempt - sum(_won(i.get("price")) for i in processed)
+    else:
+        return analysis_result
+
+    for item in taxable_items:
+        item["is_tax_free"] = False
+    if isinstance(classification, dict):
+        classification["is_tax_free"] = False
+    if exempt_left != exempt:
+        info.update(supply_value=0, vat=0, tax_exempt_amount=int(exempt_left))
     return analysis_result
 
 
@@ -481,8 +548,8 @@ def _generate(client: genai.Client, *, precise: bool = False, **request):
 def _finalize(analysis_result: Dict) -> Dict:
     if "receipt_info" not in analysis_result:
         raise ValueError("AI 응답에 receipt_info가 포함되지 않았습니다.")
-    return reconcile_amounts(normalize_account_code(normalize_statement_fields(
-        normalize_card_fields(analysis_result))))
+    return reconcile_amounts(normalize_tax_kind(normalize_account_code(
+        normalize_statement_fields(normalize_card_fields(analysis_result)))))
 
 
 def normalize_card_fields(analysis_result: Dict) -> Dict:

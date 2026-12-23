@@ -763,6 +763,20 @@ def _stats_money(value: Any) -> int:
     return int(number.quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
+_EXEMPT_FOOD = re.compile(r"우유|생두|달걀|계란|생과일|냉동\s*과일|채소|야채|레몬|라임|딸기|바나나")
+
+
+def is_deemed_target(account: Any, items: Any) -> bool:
+    """Whether a receipt's exempt amount counts toward the deemed input credit.
+
+    Cups and milk bought together are filed under one account, so 소모품비 also
+    counts when the receipt lists an exempt food. Only the exempt part is used.
+    """
+    account = str(account or "").strip()
+    return account == "재료비" or (
+        account == "소모품비" and bool(_EXEMPT_FOOD.search(str(items or ""))))
+
+
 def get_expense_stats_by_owner(
     connection: sqlite3.Connection,
     owner_uid: str,
@@ -777,7 +791,7 @@ def get_expense_stats_by_owner(
     rate_label, numerator, denominator = _deduction_fraction(deduction_rate)
 
     rows = connection.execute(
-        "SELECT date, total_amount, supply_value, vat, tax_exempt_amount, account_code "
+        "SELECT date, total_amount, supply_value, vat, tax_exempt_amount, account_code, item_summary "
         "FROM receipts WHERE owner_uid = ?",
         (owner_uid,),
     ).fetchall()
@@ -817,7 +831,7 @@ def get_expense_stats_by_owner(
         sums["tax_exempt_amount"] += exempt
         # Refunds and cancellations (negative amounts) reduce the target too,
         # matching the 면세내역 sheet's SUMIF in the Excel export.
-        if account == "재료비" and exempt != 0:
+        if exempt != 0 and is_deemed_target(account, row["item_summary"]):
             deemed_target += exempt
         categories[account]["total_amount"] += amount
         categories[account]["count"] += 1
@@ -979,11 +993,12 @@ def add_deemed_tax_to_exempt_sheet(ws_exempt, summary_rate_row: int) -> int:
     eligible_letter = eligible_header.column_letter
 
     for row in range(2, ws_exempt.max_row + 1):
-        account_code = str(ws_exempt.cell(row=row, column=5).value or "").strip()
+        eligible = is_deemed_target(ws_exempt.cell(row=row, column=5).value,
+                                    ws_exempt.cell(row=row, column=6).value)
         eligible_cell = ws_exempt.cell(
             row=row,
             column=eligible_col,
-            value="O" if account_code == "재료비" else "X",
+            value="O" if eligible else "X",
         )
         _copy_excel_style(ws_exempt.cell(row=row, column=5), eligible_cell)
         eligible_cell.alignment = Alignment(
