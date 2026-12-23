@@ -22,6 +22,7 @@ from app.core.receipt_database import connect, require_uid
 from app.models.receipt import ExcelImportRow, ReceiptAnalysisResult
 from app.services.ai_service import _NTS_NUMBER
 from app.services.sqlite_receipt_service import (
+    STATEMENT_PAYMENT_DAYS,
     _document_number,
     _duplicate_amount,
     _duplicate_summary,
@@ -291,11 +292,12 @@ class _SavedReceipts:
 
     def find(self, item: Dict[str, Any]) -> tuple:
         """(saved receipt, kind): 'saved' and 'identifier' can never be saved again,
-        'similar' (same day, total and vendor) only when the user insists."""
+        'similar' (same total and vendor within a few days, e.g. a statement and
+        its invoice) only when the user insists."""
         if item["row_key"] in self.by_source:
             return _duplicate_summary(self.by_source[item["row_key"]]), "saved"
         ids, document = _receipt_identifiers(item), _document_number(item)
-        similar = None
+        similar, gap = None, STATEMENT_PAYMENT_DAYS + 1
         for row, info, day in self.rows:
             saved_ids = _receipt_identifiers(info)
             same_vendor = _same_vendor(item["biz_number"], item["store_name"],
@@ -303,10 +305,13 @@ class _SavedReceipts:
             if (ids[0] and ids[0] == saved_ids[0]) or (
                     document and document == _document_number(info) and same_vendor):
                 return _duplicate_summary(row), "identifier"
-            if (similar is None and same_vendor and day == item["date"]
+            if (same_vendor and day and item["date"]
                     and _duplicate_amount(row["total_amount"]) == item["total_amount"]
-                    and not (_has_identifiers(ids) and _has_identifiers(saved_ids))):
-                similar = _duplicate_summary(row)
+                    and not (_has_identifiers(ids) and _has_identifiers(saved_ids))
+                    and not (document and _document_number(info))):
+                days = abs((date.fromisoformat(day) - date.fromisoformat(item["date"])).days)
+                if days < gap:
+                    similar, gap = _duplicate_summary(row), days
         return (similar, "similar") if similar else (None, None)
 
     def business_number(self, store_name: str) -> str:

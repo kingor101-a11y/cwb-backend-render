@@ -278,7 +278,16 @@ def reconcile_amounts(analysis_result: Dict) -> Dict:
             supply = taxable - vat
         elif supply == 0:
             supply = total - vat - exempt
+        untaxed = total - vat * 11
+        if vat > 0 and exempt == 0 and supply + vat == total and untaxed > 100 and any(
+                _is_plain_exempt_food(i) for i in items):
+            # Milk hidden in '공급가액': VAT is 10%, so the rest was not taxed.
+            supply, exempt = vat * 10, untaxed
         difference = total - (supply + vat + exempt)
+        rest = total - vat - exempt
+        if vat > 0 and exempt > 0 and abs(difference) > 10 and abs(rest - vat * 10) <= 10:
+            # Total, VAT and exempt amount agree; only '공급가액' was misread.
+            supply, difference = rest, Decimal(0)
         # Absorb small rounding gaps into the supply value; larger gaps are left
         # for the Excel review sheet so a misread is never silently "fixed".
         if difference != 0 and abs(difference) <= 10:
@@ -297,6 +306,14 @@ _PROCESSED_FOOD = re.compile(
     r"사과|석류|과일|수제)\s*청(?!포도|귤|매실|사과|양|경)"
     r"|시럽|퓨레|퓌레|잼|농축액|주스|쥬스|소스|파우더|볶은|로스팅"
 )
+
+
+_PLAIN_EXEMPT_FOOD = re.compile(r"우유|생두|달걀|계란|생과일|채소|야채")
+
+
+def _is_plain_exempt_food(item: Dict) -> bool:
+    name = str(item.get("name") or "")
+    return bool(_PLAIN_EXEMPT_FOOD.search(name)) and not _PROCESSED_FOOD.search(name)
 
 
 def normalize_tax_kind(analysis_result: Dict) -> Dict:
