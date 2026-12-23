@@ -30,7 +30,18 @@ from app.services.sqlite_receipt_service import (
     list_receipts_by_owner,
     update_receipt_by_owner,
 )
-from app.models.receipt import ReceiptAnalysisResponse, ReceiptListResponse, ReceiptUpdate
+from app.services.excel_import_service import (
+    MAX_FILE_SIZE as MAX_EXCEL_SIZE,
+    ExcelImportError,
+    preview_import,
+    save_import,
+)
+from app.models.receipt import (
+    ExcelImportRequest,
+    ReceiptAnalysisResponse,
+    ReceiptListResponse,
+    ReceiptUpdate,
+)
 from app.utils.file_handler import delete_file_safely
 
 
@@ -123,6 +134,28 @@ async def analyze_receipt_multi(
         replace_receipt_id=replace_receipt_id,
     )
     return ReceiptAnalysisResponse(**result)
+
+
+@router.post("/import/preview")
+def preview_excel_import(
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+):
+    """여러 건이 든 엑셀을 읽어 목록과 중복 여부를 돌려줍니다 (저장하지 않음)."""
+    content = file.file.read(MAX_EXCEL_SIZE + 1)
+    try:
+        return preview_import(file.filename or "", content, user_id=user["id"])
+    except ExcelImportError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@router.post("/import")
+def save_excel_import(
+    payload: ExcelImportRequest,
+    user: dict = Depends(get_current_user),
+):
+    """미리보기에서 고른 영수증을 한꺼번에 저장합니다."""
+    return save_import(payload.items, user_id=user["id"])
 
 
 @router.get("/", response_model=ReceiptListResponse)

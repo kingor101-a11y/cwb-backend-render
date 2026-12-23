@@ -6,8 +6,9 @@
 - 데이터 검증 및 직렬화
 """
 
-from typing import Any, Optional, List
-from pydantic import BaseModel, Field
+from datetime import date as calendar_date
+from typing import Any, Literal, Optional, List
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ReceiptAnalysisRequest(BaseModel):
@@ -97,3 +98,38 @@ class ReceiptUpdate(BaseModel):
     card_number: Optional[str] = None
 
     model_config = {"extra": "forbid"}
+
+
+class ExcelImportRow(BaseModel):
+    """엑셀에서 골라 저장할 영수증 한 건"""
+
+    row_key: str = Field(..., pattern=r"^[a-f0-9]{64}$")
+    date: str
+    payment_time: str = Field(default="", max_length=8)
+    store_name: str = Field(..., min_length=1, max_length=200)
+    biz_number: str = Field(default="", max_length=30)
+    total_amount: int = Field(..., gt=0, le=10_000_000_000)
+    supply_value: int = Field(default=0, ge=0)
+    vat: int = Field(default=0, ge=0)
+    tax_exempt_amount: int = Field(default=0, ge=0)
+    account_code: Literal["재료비", "소모품비", "식비", "차량유지비", "통신비", "수선비", "기타"]
+    item_summary: str = Field(default="", max_length=4000)
+    payment_method: str = Field(default="", max_length=50)
+    approval_number: str = Field(default="", max_length=60)
+    document_number: str = Field(default="", max_length=60)
+    allow_duplicate: bool = False
+
+    @field_validator("date")
+    @classmethod
+    def _real_date(cls, value: str) -> str:
+        return calendar_date.fromisoformat(value).isoformat()
+
+    @model_validator(mode="after")
+    def _parts_match_total(self) -> "ExcelImportRow":
+        if abs(self.supply_value + self.vat + self.tax_exempt_amount - self.total_amount) > 1:
+            raise ValueError("amounts do not add up")
+        return self
+
+
+class ExcelImportRequest(BaseModel):
+    items: List[ExcelImportRow] = Field(..., min_length=1, max_length=500)
