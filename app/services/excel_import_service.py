@@ -318,6 +318,13 @@ class _SavedReceipts:
         return numbers.most_common(1)[0][0] if numbers else ""
 
 
+def _can_fill_items(item: Dict[str, Any], duplicate: Optional[Dict[str, Any]], kind: Optional[str]) -> bool:
+    """The saved receipt is certainly this row, but its item text is empty."""
+    return (kind in ("saved", "identifier") and bool(item["item_summary"])
+            and not str(duplicate["item_summary"] or "").strip()
+            and _duplicate_amount(duplicate["total_amount"]) == item["total_amount"])
+
+
 def preview_import(filename: str, content: bytes, *, user_id: str, database_path=None) -> Dict[str, Any]:
     """Rows of the file with duplicates marked. Nothing is saved."""
     require_uid(user_id)
@@ -327,7 +334,10 @@ def preview_import(filename: str, content: bytes, *, user_id: str, database_path
     for item in items:
         item["biz_number"] = item["biz_number"] or saved.business_number(item["store_name"])
         item["duplicate_receipt"], item["duplicate_kind"] = saved.find(item)
-        item["selected"] = not (item["problem"] or item["note"] or item["duplicate_kind"])
+        item["fill_items"] = not item["problem"] and _can_fill_items(
+            item, item["duplicate_receipt"], item["duplicate_kind"])
+        item["selected"] = item["fill_items"] or not (
+            item["problem"] or item["note"] or item["duplicate_kind"])
     return {"items": items, "count": len(items),
             "duplicate_count": sum(1 for i in items if i["duplicate_kind"])}
 
@@ -354,11 +364,14 @@ def _analysis(row: ExcelImportRow) -> Dict[str, Any]:
 def save_import(rows: List[ExcelImportRow], *, user_id: str, database_path=None) -> Dict[str, Any]:
     """Save the chosen rows in one transaction: all of them or, on an error, none.
 
+    A duplicate row with fill_items adds no receipt; it only completes the empty
+    item text of the saved one.
+
     Safe to repeat: a row that was already saved is skipped by its row_key.
     """
     require_uid(user_id)
     saved_ids, skipped = [], []
-    records, sources, summaries = [], [], []
+    records, sources, summaries, filled_ids = [], [], [], []
     with closing(connect(database_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         saved = _SavedReceipts(connection, user_id)
@@ -366,7 +379,14 @@ def save_import(rows: List[ExcelImportRow], *, user_id: str, database_path=None)
         for row in rows:
             if row.row_key in done:
                 continue
-            duplicate, kind = saved.find(row.model_dump())
+            item = row.model_dump()
+            duplicate, kind = saved.find(item)
+            if row.fill_items and duplicate and _can_fill_items(item, duplicate, kind):
+                done.add(row.row_key)
+                if duplicate["id"] not in filled_ids:
+                    summaries.append((row.item_summary, duplicate["id"], user_id))
+                    filled_ids.append(duplicate["id"])
+                continue
             if duplicate and not (kind == "similar" and row.allow_duplicate):
                 skipped.append({"row_key": row.row_key, "duplicate_kind": kind,
                                 "duplicate_receipt": duplicate})
@@ -390,4 +410,4 @@ def save_import(rows: List[ExcelImportRow], *, user_id: str, database_path=None)
         ):
             if values:
                 connection.executemany(sql, values)
-    return {"saved": len(saved_ids), "receipt_ids": saved_ids, "skipped": skipped}
+    return {"saved": len(saved_ids), "receipt_ids": saved_ids, "filled": len(filled_ids), "skipped": skipped}

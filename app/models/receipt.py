@@ -118,6 +118,7 @@ class ExcelImportRow(BaseModel):
     approval_number: str = Field(default="", max_length=60)
     document_number: str = Field(default="", max_length=60)
     allow_duplicate: bool = False
+    fill_items: bool = False
 
     @field_validator("date")
     @classmethod
